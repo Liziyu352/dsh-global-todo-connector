@@ -1,6 +1,6 @@
 {
   "name": "dsh-global-todo-connector",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connect DeepSeek Harness' global todo list to external todo systems (Feishu, DingTalk, TaskWarrior, Todoist, any REST API) through YAML-defined connectors.",
   "type": "module",
   "license": "MIT",

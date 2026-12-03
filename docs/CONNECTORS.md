@@ -209,7 +209,7 @@ client:
     env:                       # 可选，附加环境变量
       TASKRC: /home/me/.taskrc
     pull:
-      run: task status:pending export
+      run: task export
       timeoutMs: 20000
       parse: json
       items: ""
@@ -593,7 +593,7 @@ client:
   executor:
     kind: cmd
     pull:
-      run: task status:pending export
+      run: task export
       timeoutMs: 20000
       parse: json
     push:
@@ -636,7 +636,7 @@ mapping:
 - TaskWarrior 原生日期是 `20261130T160000Z`，**`Date.parse` 认不出来**，`dueAt` 会是 `null`。需要先把日期转成 ISO，用 `jq` 洗一遍：
 
   ```yaml
-  run: task status:pending export | jq -c 'map(if .due then .due |= (strptime("%Y%m%dT%H%M%SZ") | strftime("%Y-%m-%dT%H:%M:%SZ")) else . end)'
+  run: task export | jq -c 'map(if .due then .due |= (strptime("%Y%m%dT%H%M%SZ") | strftime("%Y-%m-%dT%H:%M:%SZ")) else . end)'
   ```
 
 - `task import -` 收到空字符串的 `due` 或 `status: open` 时会**静默地什么都不导入**（退出码 0）。所以 `mapping.push` 里不要塞 `status`，除非你确认取值合法。

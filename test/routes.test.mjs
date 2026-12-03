@@ -177,7 +177,42 @@ test('sync reports create counts and is visible in the run log', async (t) => {
   assert.equal(runs.payload.data.runs[0].reason, 'api')
 })
 
-test('a failing sync surfaces a 400 with the executor reason', async (t) => {
+test('a sync request without a name runs every enabled connector', async (t) => {
+  const { call } = await harness(t)
+  await call('POST', '/api/global-todo-connector/connector', { name: 'demo', yaml: CONNECTOR })
+  await call('POST', '/api/global-todo-connector/connector', {
+    name: 'dormant',
+    yaml: CONNECTOR.replace('name: demo', 'name: dormant'),
+  })
+  const { status, payload } = await call('POST', '/api/global-todo-connector/sync', {})
+  assert.equal(status, 200)
+  // CONNECTOR ships enabled:false, so nothing is eligible — the endpoint must
+  // still answer instead of erroring on the missing name.
+  assert.equal(Array.isArray(payload.data.results), true)
+  assert.equal(payload.data.results.length, 0)
+})
+
+test('sync-all runs enabled connectors and reports failures per connector', async (t) => {
+  const { call } = await harness(t)
+  await call('POST', '/api/global-todo-connector/connector', {
+    name: 'good',
+    yaml: CONNECTOR.replace('name: demo', 'name: good').replace('enabled: false', 'enabled: true'),
+  })
+  await call('POST', '/api/global-todo-connector/connector', {
+    name: 'bad',
+    yaml: CONNECTOR.replace('name: demo', 'name: bad').replace('enabled: false', 'enabled: true').replace("run: \"echo '[]'\"", 'run: "exit 3"'),
+  })
+
+  const { payload } = await call('POST', '/api/global-todo-connector/sync', {})
+  const byName = Object.fromEntries(payload.data.results.map((item) => [item.connector, item]))
+  assert.equal(byName.good.ok, true)
+  assert.equal(byName.bad.ok, false)
+  assert.equal(byName.bad.reason, 'exec-failed')
+  assert.equal(payload.data.ok, 1)
+  assert.equal(payload.data.failed, 1)
+})
+
+test('a failing sync surfaces a 400 with the executor reason' , async (t) => {
   const { call } = await harness(t)
   await call('POST', '/api/global-todo-connector/connector', {
     name: 'demo',

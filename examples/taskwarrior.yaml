@@ -3,8 +3,14 @@
 # TaskWarrior is the friendliest place to start: it has a real CLI, it speaks
 # JSON, and it already stores its tasks in a file you own.
 #
-#   task export                     → a JSON array of tasks
+#   task export                     → a JSON array of every task, finished ones included
 #   task import -                   → reads JSON on stdin
+#
+# `task export` is deliberately unfiltered. Filtering it to `status:pending`
+# looks tidier, but then ticking a task off *in TaskWarrior* makes it vanish
+# from the pull instead of arriving as a completion — the local todo would stay
+# open forever. Finished records we have never seen are skipped by the engine
+# (they are history, not todos), so exporting everything costs nothing.
 #
 # Enable it by flipping `enabled` to true once `dsh_connector_validate` passes.
 version: 1
@@ -32,7 +38,7 @@ client:
   executor:
     kind: cmd
     pull:
-      run: task status:pending export
+      run: task export
       timeoutMs: 20000
       parse: json
     push:

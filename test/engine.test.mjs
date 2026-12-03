@@ -304,6 +304,42 @@ test('pull reports records that vanished remotely without deleting them', async 
   assert.equal((await store.all()).length, 1, 'a vanished remote record must not delete the local todo')
 })
 
+test('a remote completion reaches a local todo that is still open', async (t) => {
+  const { stateDir, store, remote } = await workspace(t)
+  let clock = 1000
+  const engine = createEngine({ store, stateDir, now: () => clock })
+  await engine.pull(await remote([RECORD()]))
+  assert.equal((await store.all())[0].status, 'open')
+
+  // Somebody ticks it off in the downstream system. This is the flow the whole
+  // connector exists for, so it must land locally.
+  clock = 2000
+  const report = await engine.pull(await remote([RECORD({ status: 'completed', updatedAt: 2000 })]))
+  const todo = (await store.all())[0]
+  assert.equal(todo.status, 'done', 'a completion made downstream must reach the local todo')
+  assert.equal(report.unlinked.length, 0, 'and it must count as an update, not as a disappearance')
+})
+
+test('a finished remote record is not imported as a fresh todo', async (t) => {
+  const { stateDir, store, remote } = await workspace(t)
+  const engine = createEngine({ store, stateDir, now: () => 1000 })
+
+  // The downstream has a long archive. Pointing a connector at such a system
+  // must not dump that archive into the local list: history is not a todo.
+  const report = await engine.pull(
+    await remote([
+      RECORD({ status: 'completed' }),
+      RECORD({ id: 'r2', title: 'still open' }),
+    ]),
+  )
+  const todos = await store.all()
+  assert.equal(todos.length, 1, 'only the unfinished record becomes a todo')
+  assert.equal(todos[0].title, 'still open')
+  assert.equal(report.created.length, 1)
+  assert.equal(report.skipped.length, 1)
+  assert.match(report.skipped[0].reason, /远端已完成/)
+})
+
 test('pull recovers the mapping by title when the state file is lost', async (t) => {
   const { stateDir, store, remote } = await workspace(t)
   let clock = 1000
@@ -375,7 +411,12 @@ test('push sends only tagged, locally-changed, non-inbox todos', async (t) => {
 
   const sent = JSON.parse(await readFile(out, 'utf8'))
   assert.equal(sent.length, 1)
-  assert.equal(sent[0].description, 'ours')  // task text goes as description
+  // No `mapping.push` and an identity pull mapping: the outgoing keys are the
+  // pull paths themselves, so the title travels as `title`. v1.2 derives the
+  // payload from the pull mapping instead of hardcoding remote field names —
+  // see lib/engine.js buildDefaultPushPayload.
+  assert.equal(sent[0].title, 'ours')
+  assert.equal(sent[0].description, undefined, 'an empty description is omitted, not sent as an empty string')
   assert.equal(sent[0].tags.includes('client:demo'), true)
 })
 
@@ -399,7 +440,7 @@ test('push does not resend an unchanged todo, but does resend an edited one', as
   const third = await engine.push(connector)
   assert.equal(third.pushed, 1)
   const sent = JSON.parse(await readFile(out, 'utf8'))
-  assert.equal(sent[0].description, 'b', 'a batch push always sends an array')
+  assert.equal(sent[0].title, 'b', 'a batch push always sends an array')
 })
 
 test('push honours a template tree in mapping.push', async (t) => {
@@ -440,11 +481,12 @@ test('push honours a template tree in mapping.push', async (t) => {
   assert.equal(sent[0].client, 'demo')
 })
 
-test('buildPushPayload sends the todo fields when no template is configured', () => {
-  const connector = parseConnector(
+test('buildPushPayload derives the outgoing keys from the pull mapping', () => {
+  // The identity case: local field names are also the remote's.
+  const identity = parseConnector(
     `
 version: 1
-connector: { name: demo, direction: both }
+connector: { name: demo }
 client:
   name: demo
   executor:
@@ -454,30 +496,182 @@ client:
 `,
     { source: 'test' },
   )
-  const payload = buildPushPayload(
-    { id: 't-1', title: 'x', description: 'd', dueAt: null, status: 'open', priority: 'high', tags: ['client:demo'] },
-    { remoteId: 'r1' },
-    connector,
-    1000,
-  )
-  // The task text goes out as `description` (TaskWarrior semantics); `title`
-  // is not sent at all — a `title` key with an empty description segfaults
-  // `task import` 2.6.2.
-  assert.equal(payload.description, 'x')
-  assert.equal(payload.notes, 'd')
-  assert.equal(payload.title, undefined)
+  const todo = { id: 't-1', title: 'x', description: 'd', dueAt: null, status: 'open', priority: 'high', tags: ['client:demo'] }
+  const payload = buildPushPayload(todo, { remoteId: 'r1' }, identity, 1000)
+  assert.equal(payload.title, 'x')
+  assert.equal(payload.description, 'd')
   // The default payload inverts the pull vocabulary: local `open` maps to the
   // remote word `pending` via the push fallback.
   assert.equal(payload.status, 'pending')
   // Local `high` has no entry in the default pull priority map, so it goes
   // through PRIORITY_PUSH_FALLBACK as `M`.
   assert.equal(payload.priority, 'M')
-  // Nulls are omitted, not sent.
-  assert.equal('dueAt' in payload, false)
+  assert.equal('dueAt' in payload, false, 'nulls are omitted, not sent')
   assert.equal(payload.id, 'r1')
 })
 
-test('push records the remote id so a later pull can match', async (t) => {
+test('buildPushPayload renames keys for a TaskWarrior-shaped mapping', () => {
+  // v1.2 bug B/C regression: an `id` key makes `task import -` ADD a duplicate
+  // instead of editing; `dueAt` is not TaskWarrior's field name (`due` is). Both
+  // are fixed by reading the outgoing key off `mapping.pull`.
+  const connector = parseConnector(
+    `
+version: 1
+connector: { name: tw }
+client:
+  name: tw
+  executor:
+    kind: cmd
+    pull: { run: echo }
+    push: { run: cat }
+mapping:
+  id: uuid
+  title: description
+  dueAt: due
+  status:
+    path: status
+    map: { pending: open, completed: done }
+  priority:
+    path: priority
+    map: { H: urgent, M: high }
+  updatedAt: modified
+  tags: tags
+`,
+    { source: 'test' },
+  )
+  const todo = {
+    id: 't-1',
+    title: '买牛奶',
+    description: '两升',
+    dueAt: '2026-12-01T01:00:00.000Z',
+    status: 'done',
+    priority: 'urgent',
+    tags: ['client:tw', 'tw'],
+  }
+  const payload = buildPushPayload(todo, { remoteId: '104be7ac' }, connector, 1000)
+  assert.equal(payload.uuid, '104be7ac', 'the remote id must travel as the pull-side id key')
+  assert.equal(payload.id, undefined, 'an `id` key would make task import create a duplicate')
+  assert.equal(payload.description, '买牛奶', 'the local title lands on the declared description key')
+  assert.equal(payload.due, todo.dueAt)
+  assert.equal(payload.dueAt, undefined)
+  assert.equal(payload.status, 'completed', 'the pull map is inverted for push')
+  assert.equal(payload.priority, 'H')
+})
+
+test('a declared key always beats an undeclared fallback', () => {
+  // TaskWarrior maps title -> description, so the local description would
+  // resolve to the same remote key. The declared mapping must win; otherwise the
+  // description would overwrite the task text.
+  const connector = parseConnector(
+    `
+version: 1
+connector: { name: tw }
+client:
+  name: tw
+  executor:
+    kind: cmd
+    pull: { run: echo }
+    push: { run: cat }
+mapping:
+  id: uuid
+  title: description
+`,
+    { source: 'test' },
+  )
+  const todo = { id: 't-1', title: 'task text', description: 'extra notes', status: 'open', priority: 'normal', tags: [] }
+  const payload = buildPushPayload(todo, undefined, connector, 1000)
+  assert.equal(payload.description, 'task text')
+})
+
+test('buildDefaultPushPayload nests dotted paths like Feishu fields', () => {
+  const connector = parseConnector(
+    `
+version: 1
+connector: { name: feishu }
+client:
+  name: feishu
+  executor:
+    kind: cmd
+    pull: { run: echo }
+    push: { run: cat }
+mapping:
+  id: record_id
+  title: fields.任务名称
+`,
+    { source: 'test' },
+  )
+  const todo = { id: 't-1', title: '写周报', description: '', status: 'open', priority: 'normal', tags: [] }
+  const payload = buildPushPayload(todo, { remoteId: 'rec-9' }, connector, 1000)
+  assert.equal(payload.record_id, 'rec-9')
+  assert.deepEqual(payload.fields, { 任务名称: '写周报' })
+})
+
+test('a local edit still reaches the downstream after an intervening pull', async (t) => {
+  // v1.2 bug A regression. Pull runs before push in a `both` connector, and v1.1
+  // wrote `localUpdatedAt = todo.updatedAt` from the "nothing changed remotely"
+  // branch. That swallowed the user's unpushed edit, so the next push computed
+  // `changedLocally === false` and dropped it — the connector looked like a
+  // one-way import. The watermark now only advances when the local side did not
+  // move since the last sync.
+  const { dir, stateDir, store } = await workspace(t)
+  const out = path.join(dir, 'pushed.json')
+  const sent = path.join(dir, 'remote.json')
+  await writeFile(sent, JSON.stringify([RECORD({ id: 'r1', title: 'remote title' })]))
+
+  const connector = parseConnector(
+    `
+version: 1
+connector: { name: demo, enabled: true }
+client:
+  name: demo
+  executor:
+    kind: cmd
+    pull:
+      run: "cat ${sent}"
+      parse: json
+    push:
+      run: "cat > ${out}"
+      stdin: batch
+mapping:
+  id: id
+  title: title
+  status: status
+  updatedAt: updatedAt
+`,
+    { source: 'test' },
+  )
+
+  let clock = 1000
+  const engine = createEngine({ store, stateDir, now: () => clock })
+
+  // 1. Pull creates the local todo from the remote record.
+  const first = await engine.pull(connector)
+  assert.equal(first.created.length, 1)
+  const [created] = await store.all()
+
+  // 2. The user edits it here, and time moves on.
+  clock = 5000
+  await store.update((doc) => ({
+    next: doc.todos.map((todo) => (todo.id === created.id ? { ...todo, title: 'edited here', updatedAt: 5000 } : todo)),
+    result: null,
+  }))
+
+  // 3. A pull runs again with an UNCHANGED remote record (this is what used to
+  //    eat the edit).
+  clock = 6000
+  const second = await engine.pull(connector)
+  assert.equal(second.updated.length, 0, 'an unchanged remote record must not overwrite the local edit')
+
+  // 4. The push must still see the edit as pending and send it.
+  clock = 7000
+  const pushed = await engine.push(connector)
+  assert.equal(pushed.pushed, 1, 'the local edit must survive an intervening pull')
+  const batch = JSON.parse(await readFile(out, 'utf8'))
+  assert.equal(batch[0].title, 'edited here')
+  assert.equal(batch[0].id, 'r1', 'the push must address the existing remote record')
+})
+
+test('push records the remote id so a later pull can match' , async (t) => {
   const { dir, stateDir, store } = await workspace(t)
   const connector = captureConnector(path.join(dir, 'pushed.json'))
   const engine = createEngine({ store, stateDir, now: () => 1000 })

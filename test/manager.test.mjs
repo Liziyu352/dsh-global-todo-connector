@@ -147,6 +147,144 @@ test('scheduled connectors only arm when enabled', async (t) => {
   assert.deepEqual(status.scheduled, ['active'])
 })
 
+/**
+ * A connector file with an explicit `schedule` block, built instead of string-
+ * patched: `schedule` lives inside `connector:`, and a top-level key would be
+ * silently ignored (the parser only rejects unknown keys where it can be sure
+ * the user meant them).
+ */
+function scheduledConnector(name, scheduleLines, { enabled = true } = {}) {
+  return `
+version: 1
+connector:
+  name: ${name}
+  enabled: ${enabled}
+  direction: pull
+  schedule:
+${scheduleLines.map((line) => `    ${line}`).join('\n')}
+client:
+  name: ${name}
+  executor:
+    kind: cmd
+    pull:
+      run: "echo '[]'"
+      parse: json
+`
+}
+
+test('a cron schedule arms a timer and reports when it will fire', async (t) => {
+  const { manager: registry } = await manager(t)
+  await registry.writeConnector('cronny', scheduledConnector('cronny', ['cron: "0 9 * * *"']))
+
+  const listed = await registry.listConnectors()
+  const entry = listed.find((item) => item.name === 'cronny')
+  assert.equal(entry.cron, '0 9 * * *')
+  assert.equal(entry.everyMinutes, 0, 'cron pins the interval off so only one timer exists')
+  assert.equal(entry.scheduleLabel, '每天 09:00')
+
+  await registry.start()
+  const status = await registry.status()
+  assert.deepEqual(status.scheduled, ['cronny'], 'a cron-only connector still counts as scheduled')
+
+  const armed = (await registry.listConnectors()).find((item) => item.name === 'cronny')
+  assert.equal(typeof armed.nextRunAt, 'number', 'the armed timer reports its next fire time')
+  const next = new Date(armed.nextRunAt)
+  assert.equal(next.getHours(), 9)
+  assert.equal(next.getMinutes(), 0)
+  assert(armed.nextRunAt > Date.now(), 'the reported instant is in the future')
+})
+
+test('an edited file is picked up without a restart', async (t) => {
+  const { manager: registry, dir } = await manager(t)
+  await registry.writeConnector('later', scheduledConnector('later', ['everyMinutes: 0']))
+  await registry.start()
+  assert.equal((await registry.listConnectors()).find((item) => item.name === 'later').nextRunAt, null)
+
+  // Hand-edit the file the way a user would: no tool call, no write path.
+  const file = path.join(dir, 'plugin', 'connectors', 'later.yaml')
+  const text = await readFile(file, 'utf8')
+  await writeFile(file, text.replace('everyMinutes: 0', 'cron: "*/10 * * * *"'), 'utf8')
+
+  // fs.watch → 300 ms debounce → reschedule. Poll instead of sleeping a fixed
+  // amount so the test is not flaky on a loaded machine.
+  let entry
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    entry = (await registry.listConnectors()).find((item) => item.name === 'later')
+    if (typeof entry.nextRunAt === 'number') break
+  }
+  assert.equal(typeof entry.nextRunAt, 'number', 'an external edit must arm a timer without a restart')
+  assert.equal(entry.cron, '*/10 * * * *')
+  assert.equal(entry.nextRunAt % (10 * 60 * 1000), 0, 'the armed instant lands on a boundary of the crontab')
+})
+
+test('a connector deleted behind our back loses its timer', async (t) => {
+  const { manager: registry, dir } = await manager(t)
+  await registry.writeConnector('goner', scheduledConnector('goner', ['everyMinutes: 5']))
+  await registry.start()
+  assert.equal(typeof (await registry.listConnectors()).find((item) => item.name === 'goner').nextRunAt, 'number')
+
+  await rm(path.join(dir, 'plugin', 'connectors', 'goner.yaml'))
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    if (!(await registry.status()).scheduled.includes('goner')) break
+  }
+  assert.equal((await registry.status()).scheduled.includes('goner'), false, 'a deleted file must not keep firing')
+})
+
+test('an everyMinutes connector also reports its next run' , async (t) => {
+  const { manager: registry } = await manager(t)
+  await registry.writeConnector('intervalle', scheduledConnector('intervalle', ['everyMinutes: 30']))
+  await registry.start()
+  const entry = (await registry.listConnectors()).find((item) => item.name === 'intervalle')
+  assert.equal(entry.scheduleLabel, '每 30 分钟')
+  assert.equal(typeof entry.nextRunAt, 'number')
+  // 30 minutes is close enough for a wall-clock assertion.
+  assert(Math.abs(entry.nextRunAt - (Date.now() + 30 * 60_000)) < 10_000)
+})
+
+test('a disabled connector reports no next run', async (t) => {
+  const { manager: registry } = await manager(t)
+  await registry.writeConnector('dormant', scheduledConnector('dormant', ['cron: "0 9 * * *"'], { enabled: false }))
+  await registry.start()
+  const entry = (await registry.listConnectors()).find((item) => item.name === 'dormant')
+  assert.equal(entry.nextRunAt, null)
+  assert.deepEqual((await registry.status()).scheduled, [])
+})
+
+test('cron and everyMinutes cannot both be set', async (t) => {
+  const { manager: registry } = await manager(t)
+  await assert.rejects(
+    registry.writeConnector('clash', scheduledConnector('clash', ['cron: "0 9 * * *"', 'everyMinutes: 30'])),
+    (error) => {
+      assert.equal(error.reason, 'invalid-connector')
+      assert.match(error.message, /只能二选一/)
+      return true
+    },
+  )
+})
+
+test('an invalid crontab is refused with the offending field', async (t) => {
+  const { manager: registry } = await manager(t)
+  await assert.rejects(registry.writeConnector('badcron', scheduledConnector('badcron', ['cron: "0 25 * * *"'])), (error) => {
+    assert.equal(error.reason, 'invalid-connector')
+    assert.match(error.message, /超出范围 0-23/)
+    return true
+  })
+})
+
+test('cron is refused together with watcher: hub', async (t) => {
+  const { manager: registry } = await manager(t)
+  await assert.rejects(
+    registry.writeConnector('hubcron', scheduledConnector('hubcron', ['cron: "0 9 * * *"']).replace('  direction: pull', '  direction: pull\n  watcher: hub')),
+    (error) => {
+      assert.equal(error.reason, 'invalid-connector')
+      assert.match(error.message, /watcher 是 hub/)
+      return true
+    },
+  )
+})
+
 test('hub features fail with a readable message when no hub is configured', async (t) => {
   const { manager: registry } = await manager(t)
   await assert.rejects(registry.hubStatus(), (error) => {

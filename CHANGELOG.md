@@ -4,6 +4,36 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-03 — v1.2: 定时同步真正生效 + 一键同步
+
+修掉三个让「自动化同步」名不副实的缺陷，并补上一直缺的两件事：能写 crontab、能在 GUI 里点一下同步。
+
+### Added
+
+- **`schedule.cron`**：连接器可以直接写 crontab 表达式（5 字段，支持 `*`/`?`、范围、步进、逗号列表、月份名与星期名、`@hourly` 等 shorthand）。与 `everyMinutes` 互斥——cron 已完整描述时刻，同时给两个会让定时器变成两个。实现是 `lib/cron.js`，零依赖，显式拒绝秒字段、`L`/`W`/`#`、`@reboot`，拒绝时带行内字段名。
+- **目录监视**：手改连接器 YAML 不再需要重启宿主。`fs.watch` + 300 ms 防抖后整表重建定时器；新文件排上、改动重算、删除清掉、编辑器半写的坏文件跳过并等下次事件。无法监视的文件系统上记一条 warn，明说降级。
+- **`dsh_connector_sync` 不传 `name`**：按顺序同步所有已启用的连接器（顺序而非并发——两个连接器可能指向同一个下游）。HTTP 侧对应 `POST /api/global-todo-connector/sync` 的 body 省略 `name`。
+- **设置页同步面板**：连接器列表 + 每行「同步」+ 顶部「全部同步」。每行显示方向、下次自动运行时刻、上次结果摘要（`+新建 ~更新 ↑推送 !冲突 −远端消失`）。
+- **`dsh_connector_status` 的 `config.schema`**：如实报告设置页能不能出现（见下）。
+
+### Fixed
+
+- **同步只发生一次**：`pull` 在「远端未变」分支里无条件推进本地水位线，把尚未推送的本地编辑一并标记成已同步，导致此后的 `push` 永远算不出「本地有改动」。现在只有本地确实变了才保留旧水位线。（`test/engine.test.mjs` → `a local edit still reaches the downstream after an intervening pull`，先在旧代码上确认它失败再修。）
+- **推送写出重复任务**：没有 `mapping.push` 模板时推送体硬编码 `id`，而 `task import -` 只认 `uuid`，于是每次推送都新建一条。现在推送体的键名**从 `mapping.pull` 的路径反推**，语义由 pull 映射唯一决定；同一处修掉 `dueAt → due`、`notes → annotations` 的字段名错配。重复键用「先声明者胜」保护，避免未声明的本地 `description` 覆盖任务正文。
+- **连接器默认单向**：`direction` 默认值从写死的 `pull` 改成按执行器能力推断（两个方向都有 → `both`）。配了推送命令就说明想推，默认值不该比数据本身更保守。
+- **`round-trip` 凭空多出每 15 分钟的定时器**：序列化时把 `everyMinutes: 0` 当默认值省略，而解析时默认是 15。现在总是写出该字段。
+- **每次同步都报 11 条「远端已消失」**：`unlinked` 判定假设「拉取 = 拉全部」，而 TaskWarrior 的 pull 用 `status:pending` 过滤，于是每条被自己推送成 `completed` 的任务下一轮都被当成「远端删了」。现在已完成/已取消的本地待办不参与该判定——一条永远为真、永远无法处理的告警只会训练用户忽略这一栏。
+- **设置页不出现**（三处，累计）：DSH 的 exact 路由表只按 path 键控（同 path 第二个 method 会让整批注册中断）→ 改成一个 path 一条路由、handler 内分发 405；路由默认要 cookie 鉴权（脚本永远 401）→ 显式 `auth: 'anonymous'` + handler 内 loopback 三条件校验；`link:` 安装下 `@deepseek-ai/schemastery` 从包真实路径解析不到 → 声明为 `dependencies` + `schema.js` 顶层 await try/catch 降级。
+
+### Docs
+
+- `README.md` 新增「配置页在哪里」：左下角设置 → 通用设置 → 全局待办连接器，以及三条排障路径。
+- `changelog/` 目录：`bugs.md`（每条缺陷的现象 → 根因因果链 → 修法 → 钉住它的测试）与 `hacks.md`（每处刻意保留的 hack 的约束 / 为什么别的方案更差 / 拆掉它的条件）。
+
+### Tests
+
+- Node: 188 passing（was 153；+11 cron、+9 client、+15 其余）。
+
 ## [Unreleased] — v2: hub proxy layer
 
 Implements [docs/DESIGN-v2.md](docs/DESIGN-v2.md). The hub graduates from a

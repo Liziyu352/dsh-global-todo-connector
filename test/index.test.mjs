@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -52,9 +53,13 @@ async function home(t) {
   return dir
 }
 
-test('the module exports the shape a DSH host bundle expects', () => {
+test('the module exports the shape a DSH host bundle expects', async () => {
   assert.equal(name, 'dsh-global-todo-connector')
-  assert.equal(VERSION, '0.1.0')
+  // Compare against package.json rather than a literal: a version bump should
+  // not require editing a test, but a mismatch between the two is a real bug
+  // (the panel and /health would report different numbers).
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(VERSION, manifest.version)
   assert.equal(typeof apply, 'function')
   assert.deepEqual(DEFAULT_CONFIG_KEYS, ['storePath', 'dataDir', 'hub', 'fileProxy', 'tools', 'routes', 'schedule', 'settingsPage', 'detailPage', 'sidebarTab'])
 })

@@ -143,7 +143,36 @@ test('sync returns a report and logs it', async (t) => {
   assert.equal(runs.runs.length, 1)
 })
 
-test('a failing sync is reported as ok:false with the executor reason', async (t) => {
+test('sync without a name runs every enabled connector', async (t) => {
+  const { run, byName } = await toolkit(t)
+  await run('dsh_connector_write', {
+    name: 'good',
+    yaml: CONNECTOR.replace('name: demo', 'name: good').replace('enabled: false', 'enabled: true'),
+  })
+  await run('dsh_connector_write', {
+    name: 'bad',
+    yaml: CONNECTOR.replace('name: demo', 'name: bad').replace('enabled: false', 'enabled: true').replace("run: \"echo '[]'\"", 'run: "exit 5"'),
+  })
+  await run('dsh_connector_write', { name: 'idle', yaml: CONNECTOR.replace('name: demo', 'name: idle') })
+
+  const synced = await run('dsh_connector_sync', {})
+  assert.equal(synced.ok, true)
+  assert.equal(Array.isArray(synced.results), true)
+  assert.equal(synced.results.length, 2, 'the disabled connector is skipped')
+  assert.equal(synced.okCount, 1)
+  assert.equal(synced.failedCount, 1)
+  const bad = synced.results.find((item) => item.connector === 'bad')
+  assert.equal(bad.ok, false)
+  assert.equal(bad.reason, 'exec-failed')
+
+  // The renderer must describe the batch, not crash on a missing `report`.
+  const blocks = byName.get('dsh_connector_sync').output.render({}, synced)
+  const rendered = blocks.map((block) => block.text ?? '').join('\n')
+  assert.match(rendered, /同步 2 个连接器/)
+  assert.match(rendered, /bad：失败/)
+})
+
+test('a failing sync is reported as ok:false with the executor reason' , async (t) => {
   const { run } = await toolkit(t)
   await run('dsh_connector_write', { name: 'demo', yaml: CONNECTOR.replace("run: \"echo '[]'\"", 'run: "exit 4"') })
   const synced = await run('dsh_connector_sync', { name: 'demo' })

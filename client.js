@@ -95,6 +95,17 @@
           tokenHint: 'hub 访问令牌（write-only：留空保存=不更改，已存值不回显）',
           expand: '展开配置',
           collapse: '收起',
+          syncTitle: '同步',
+          syncHint: '立即把待办推给下游 / 从下游拉取。定时同步看每个连接器自己的 schedule。',
+          syncAll: '全部同步',
+          syncNoConnectors: '还没有连接器。用 dsh_connector_scaffold 生成一个，改完写回即可。',
+          syncBusy: '同步中…',
+          syncFailed: '同步失败：',
+          syncDisabled: '已停用',
+          syncNext: '下次',
+          syncNever: '不会自动跑',
+          syncNoChange: '没有变化',
+          syncRefresh: '刷新',
         },
         en: {
           title: 'Global Todo Connector',
@@ -113,6 +124,17 @@
           tokenHint: 'Hub access token (write-only: save with empty text to keep the stored value; it is never echoed back)',
           expand: 'Show settings',
           collapse: 'Hide',
+          syncTitle: 'Sync',
+          syncHint: 'Push local todos downstream and pull remote ones now. Automatic runs follow each connector’s own schedule.',
+          syncAll: 'Sync all',
+          syncNoConnectors: 'No connectors yet. Generate one with dsh_connector_scaffold, edit it, then write it back.',
+          syncBusy: 'Syncing…',
+          syncFailed: 'Sync failed: ',
+          syncDisabled: 'Disabled',
+          syncNext: 'Next',
+          syncNever: 'No timer',
+          syncNoChange: 'no changes',
+          syncRefresh: 'Refresh',
         },
       }
 
@@ -253,14 +275,244 @@
         }
       }
 
+      // -- sync panel ------------------------------------------------------
+      //
+      // The config form answers "how should this plugin behave"; this answers
+      // "is it working right now". Kept in its own controller because its state
+      // has a totally different lifecycle (network calls, per-connector results)
+      // and must not make the settings form look dirty.
+
+      /** Base path of the plugin's own HTTP surface (Host entry id, not package name). */
+      const API_BASE = '/api/global-todo-connector'
+
+      /** One fetch against the plugin's API, unwrapping the {ok, data} envelope. */
+      async function apiCall(path, init) {
+        const response = await fetch(`${API_BASE}${path}`, {
+          credentials: 'same-origin',
+          ...init,
+          headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+        })
+        const payload = await response.json().catch(() => null)
+        if (payload === null || typeof payload !== 'object') {
+          throw new Error(`HTTP ${response.status}`)
+        }
+        if (payload.ok === false) {
+          const error = new Error(payload.error ?? `HTTP ${response.status}`)
+          error.reason = payload.reason
+          throw error
+        }
+        return payload.data
+      }
+
+      /** Epoch ms → short "今天 15:30" style label; null → the "no timer" word. */
+      function formatWhen(at, t) {
+        if (typeof at !== 'number' || !Number.isFinite(at)) return t('syncNever')
+        const date = new Date(at)
+        const now = new Date()
+        const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()
+        const time = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+        if (sameDay) return `${time}`
+        return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${time}`
+      }
+
+      /** Compact one-line summary of a run report, for the per-connector row. */
+      function summarizeReport(report, t) {
+        if (report === undefined || report === null) return ''
+        const bits = []
+        if (report.created) bits.push(`+${report.created}`)
+        if (report.updated) bits.push(`~${report.updated}`)
+        if (report.pushed) bits.push(`↑${report.pushed}`)
+        if (report.conflicts) bits.push(`!${report.conflicts}`)
+        if (report.unlinked) bits.push(`−${report.unlinked}`)
+        return bits.length > 0 ? bits.join(' ') : t('syncNoChange')
+      }
+
+      function createSyncController(t) {
+        const store = createSnapshotStore({
+          loading: false,
+          connectors: [],
+          running: '',
+          results: {},
+          // Two separate fields on purpose: a failed *sync* must survive the
+          // refresh that follows it, or the panel would clear the very error the
+          // user pressed the button to see. `loadError` is about the connector
+          // list, `error` is about the last run.
+          error: '',
+          loadError: '',
+        })
+
+        const refresh = async () => {
+          store.update((state) => { state.loading = true })
+          try {
+            const data = await apiCall('/connectors', { method: 'GET' })
+            const list = Array.isArray(data?.connectors) ? data.connectors : []
+            store.update((state) => {
+              state.loading = false
+              state.loadError = ''
+              state.connectors = list.map((item) => ({
+                name: item.name,
+                label: item.label || item.name,
+                enabled: item.enabled === true,
+                direction: item.direction,
+                scheduleLabel: item.scheduleLabel ?? '',
+                nextRunAt: typeof item.nextRunAt === 'number' ? item.nextRunAt : null,
+                ok: item.ok !== false,
+                error: item.error ?? '',
+              }))
+            })
+          } catch (error) {
+            store.update((state) => {
+              state.loading = false
+              state.loadError = error?.message ?? String(error)
+            })
+          }
+        }
+
+        const runOne = async (name) => {
+          store.update((state) => { state.running = name; state.error = '' })
+          try {
+            const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({ name }) })
+            store.update((state) => { state.results[name] = data?.report ?? null })
+          } catch (error) {
+            store.update((state) => { state.error = `${name}: ${error?.message ?? String(error)}` })
+          } finally {
+            store.update((state) => { state.running = '' })
+          }
+          await refresh()
+        }
+
+        const runAll = async () => {
+          store.update((state) => { state.running = '*'; state.error = '' })
+          try {
+            const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({}) })
+            const results = Array.isArray(data?.results) ? data.results : []
+            store.update((state) => {
+              for (const item of results) {
+                state.results[item.connector] = item.ok === true ? item.report : { failed: true, error: item.error }
+              }
+              if (typeof data?.failed === 'number' && data.failed > 0) {
+                state.error = `${data.failed} 个连接器同步失败`
+              }
+            })
+          } catch (error) {
+            store.update((state) => { state.error = error?.message ?? String(error) })
+          } finally {
+            store.update((state) => { state.running = '' })
+          }
+          await refresh()
+        }
+
+        // Memoized so React's useSyncExternalStore sees a stable snapshot.
+        let cached = null
+        let cachedState = null
+        const projection = () => {
+          const state = store.getSnapshot()
+          if (cached !== null && cachedState === state) return cached
+          cachedState = state
+          cached = {
+            t,
+            loading: state.loading,
+            running: state.running,
+            // The list error is the more fundamental one: if we cannot even read
+            // the connectors, the per-connector results below are stale.
+            error: state.loadError !== '' ? state.loadError : state.error,
+            connectors: state.connectors.map((item) => ({
+              ...item,
+              when: formatWhen(item.nextRunAt, t),
+              result: summarizeReport(state.results[item.name], t),
+            })),
+            anyEnabled: state.connectors.some((item) => item.enabled && item.ok),
+          }
+          return cached
+        }
+
+        // Load once on module apply; the panel also offers an explicit refresh.
+        void refresh()
+
+        return { store, projection, actions: { refresh, runOne, runAll } }
+      }
+
       /** One short status line for collapsed chrome (row head). */
       function statusLine(view) {
         const hubUrl = view.fields.find((item) => item.key === 'hub.url')?.text
         return hubUrl && hubUrl.trim() !== '' ? `${view.t('rowHub')}` : view.t('rowLocal')
       }
 
+      /**
+       * The "is it working right now" block: connector rows with a per-row Sync
+       * button plus one Sync-all.
+       *
+       * Deliberately plain (no design-system table): the rows are three fields
+       * wide, and a real table would fight the settings form's own layout.
+       */
+      function syncPanel(view, actions) {
+        const t = view.t
+        const rows = []
+        for (const item of view.connectors) {
+          const busy = view.running === item.name || view.running === '*'
+          rows.push(h('div', {
+            key: item.name,
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '4px 0',
+              opacity: item.ok === false ? 0.55 : 1,
+            },
+          },
+            h('span', { style: { fontWeight: 500 } }, item.label),
+            h('span', { style: { opacity: 0.6, fontSize: 12 } }, item.direction ?? ''),
+            h('span', { style: { opacity: 0.6, fontSize: 12 } },
+              item.enabled ? `${t('syncNext')} ${item.when}${item.scheduleLabel ? ` · ${item.scheduleLabel}` : ''}` : t('syncDisabled')),
+            item.result !== '' ? h('span', { style: { opacity: 0.75, fontSize: 12, marginLeft: 'auto' } }, item.result) : null,
+            h('button', {
+              type: 'button',
+              disabled: busy || item.ok === false,
+              onClick: () => actions.runOne(item.name),
+              style: {
+                marginLeft: item.result !== '' ? 8 : 'auto',
+                padding: '2px 10px',
+                borderRadius: 6,
+                border: '1px solid var(--dsw-divider, rgba(128,128,128,0.3))',
+                background: 'transparent',
+                color: 'inherit',
+                font: 'inherit',
+                cursor: busy || item.ok === false ? 'default' : 'pointer',
+              },
+            }, busy ? t('syncBusy') : t('syncTitle')),
+          ))
+        }
+
+        return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, paddingBottom: 12 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h('span', { style: { fontWeight: 600 } }, t('syncTitle')),
+            h('span', { style: { opacity: 0.6, fontSize: 12 } }, t('syncHint')),
+            h('button', {
+              type: 'button',
+              disabled: view.running !== '' || !view.anyEnabled,
+              onClick: () => actions.runAll(),
+              style: {
+                marginLeft: 'auto',
+                padding: '2px 10px',
+                borderRadius: 6,
+                border: '1px solid var(--dsw-divider, rgba(128,128,128,0.3))',
+                background: 'transparent',
+                color: 'inherit',
+                font: 'inherit',
+                cursor: view.running !== '' || !view.anyEnabled ? 'default' : 'pointer',
+              },
+            }, view.running !== '' ? t('syncBusy') : t('syncAll')),
+          ),
+          view.error !== '' ? h('div', { style: { color: 'var(--dsw-danger, #c0392b)', fontSize: 12 } }, `${t('syncFailed')}${view.error}`) : null,
+          rows.length > 0 ? rows : h('div', { style: { opacity: 0.7, fontSize: 12 } }, t('syncNoConnectors')),
+        )
+      }
+
       /** The shared form body — identical field set for every seat. */
-      function formBody(view, actions) {
+      function formBody(view, props) {
+        // `props` is the component's own props: the seat spread the inject face
+        // into it, so it carries both hooks and both action sets.
+        const actions = props
         const t = view.t
         const labels = {
           unavailable: t('unavailable'),
@@ -302,12 +554,16 @@
           onEdit: (text) => actions.editToken(text),
         }))
 
-        return h(SettingsForm, {
-          labels,
-          state: { available: true, writable: view.writable, dirty: view.dirty, invalid: view.invalid, saving: view.saving },
-          onSave: actions.save,
-          onDiscard: actions.discard,
-        }, fieldNodes)
+        const syncView = props.useConnectorSync((state) => state)
+        return h('div', null,
+          syncPanel(syncView, props),
+          h(SettingsForm, {
+            labels,
+            state: { available: true, writable: view.writable, dirty: view.dirty, invalid: view.invalid, saving: view.saving },
+            onSave: actions.save,
+            onDiscard: actions.discard,
+          }, fieldNodes),
+        )
       }
 
       /** Seat: settings panel General row — collapsed head, expandable full form. */
@@ -434,6 +690,11 @@
         ctx.effect(() => ctx.locale.register(NS, { zh: LOCALE.zh, en: LOCALE.en }), `${NS}: dictionaries`)
         const t = ctx.locale.bind(NS)
 
+        // The sync controller needs no Host service (it talks to our own HTTP
+        // route), so it lives outside the config-form effect: a Host whose
+        // settings service is unavailable still gets a working sync button.
+        const syncController = createSyncController(t)
+
         ctx.effect(() => {
           let controller
           try { controller = createController(ctx.configForms.get(NS), t) } catch (error) {
@@ -441,15 +702,20 @@
             return
           }
 
-          /** One inject face shared by every seat: the projection hook plus the controller actions. */
+          /** One inject face shared by every seat: both hooks plus both action sets. */
           const injectFace = () => ({
             hooks: {
               connectorSettings: {
                 getSnapshot: () => controller.projection(),
                 subscribe: (listener) => controller.store.subscribe(listener),
               },
+              connectorSync: {
+                getSnapshot: () => syncController.projection(),
+                subscribe: (listener) => syncController.store.subscribe(listener),
+              },
             },
             ...controller.actions,
+            ...syncController.actions,
           })
 
           const installGeneral = () => ctx.slots.inject('settings.general.item', () => ctx.slots.register({
@@ -546,7 +812,7 @@
         }, `${NS}: settings seats`)
       }
 
-      return { inject: ['slots', 'locale', 'configForms'], apply }
+      return { name: 'dsh-global-todo-connector', inject: ['slots', 'locale', 'configForms'], apply }
     },
   })
 })()
