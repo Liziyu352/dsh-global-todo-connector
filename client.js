@@ -85,6 +85,7 @@
           syncNever: '没有定时',
           syncNoChange: '没有变化',
           syncRefresh: '刷新',
+          syncDormant: '宿主里没有安装 dsh-global-todo，本插件当前不启用',
           syncUnknown: '读不到连接器列表',
         },
         en: {
@@ -136,6 +137,7 @@
           syncNever: 'No timer',
           syncNoChange: 'no changes',
           syncRefresh: 'Refresh',
+          syncDormant: 'dsh-global-todo is not installed on this host, so this plugin stays dormant',
           syncUnknown: 'Cannot read the connector list',
         },
       }
@@ -395,14 +397,25 @@
 
       const API_BASE = '/api/global-todo-connector'
 
-      async function apiCall(path, init) {
+      async function apiCall(path, init, t) {
         const response = await fetch(`${API_BASE}${path}`, {
           credentials: 'same-origin',
           ...init,
           headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
         })
         const payload = await response.json().catch(() => null)
-        if (payload === null || typeof payload !== 'object') throw new Error(`HTTP ${response.status}`)
+        if (payload === null || typeof payload !== 'object') {
+          // A 404 here is the plugin being dormant rather than a bug: the HTTP
+          // surface is registered only when dsh-global-todo is present, so an
+          // uninstalled companion looks exactly like a missing route. Say so,
+          // otherwise the panel reports a bare "HTTP 404" that reads as broken.
+          const dormant = response.status === 404
+          // `t` is optional so a caller without locale still gets a usable
+          // message rather than a TypeError on top of the original failure.
+          const error = new Error(dormant && typeof t === 'function' ? t('syncDormant') : `HTTP ${response.status}`)
+          error.reason = dormant ? 'dormant' : 'http'
+          throw error
+        }
         if (payload.ok === false) {
           const error = new Error(payload.error ?? `HTTP ${response.status}`)
           error.reason = payload.reason
@@ -447,7 +460,7 @@
         const refresh = async () => {
           store.update((state) => ({ ...state, loading: true }))
           try {
-            const data = await apiCall('/connectors', { method: 'GET' })
+            const data = await apiCall('/connectors', { method: 'GET' }, t)
             const list = Array.isArray(data?.connectors) ? data.connectors : []
             store.update((state) => ({
               ...state,
@@ -481,12 +494,12 @@
         }
 
         const runOne = (name) => settle(name, async () => {
-          const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({ name }) })
+          const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({ name }) }, t)
           store.update((state) => ({ ...state, results: { ...state.results, [name]: data?.report ?? null } }))
         })
 
         const runAll = () => settle('*', async () => {
-          const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({}) })
+          const data = await apiCall('/sync', { method: 'POST', body: JSON.stringify({}) }, t)
           const results = Array.isArray(data?.results) ? data.results : []
           store.update((state) => {
             const merged = { ...state.results }

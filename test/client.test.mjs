@@ -457,6 +457,29 @@ test('a failing sync surfaces the reason and frees the button', async () => {
   assert.equal(view.running, '', 'a failure must not leave the row stuck in "Syncing…"')
 })
 
+test('a 404 from our own route reads as dormant, not as a broken panel', async () => {
+  // When dsh-global-todo is absent the plugin stays dormant and never registers
+  // its HTTP surface, so every route answers 404 with a non-JSON body. Reporting
+  // a bare "HTTP 404" sends the reader looking for a bug in the panel.
+  const { module } = await loadClient({
+    fetch: async () => ({
+      status: 404,
+      json: async () => {
+        throw new Error('Unexpected token < in JSON')
+      },
+    }),
+  })
+  const { ctx, slots } = makeCtx()
+  module.apply(ctx)
+  await new Promise((done) => setTimeout(done, 0))
+
+  const face = seatOf(slots, 'settings.section').entry.inject()
+  await face.syncActions.refresh()
+  const view = face.sync.projection()
+  assert.match(view.error, /dsh-global-todo/, 'the message must name the missing companion')
+  assert.doesNotMatch(view.error, /HTTP 404/, 'a dormant plugin is not an HTTP failure')
+})
+
 test('the panel renders without a config form (settings service missing)', async () => {
   // The section itself refuses to render without the form, but the sync panel's
   // controller is created regardless — it only needs our own HTTP route.

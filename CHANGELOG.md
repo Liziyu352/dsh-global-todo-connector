@@ -4,6 +4,46 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-04 — 配置页真的出现了
+
+0.3.0 把三处装配错误修掉，单测全绿、无头验收也全绿，但真实宿主里仍然没有配置页。原因在
+第四处，而且 0.3.0 用的修法本身是错的。
+
+### Fixed
+
+- **`Config` 求值时机错了（0.3.0 引入）。** 当时改成 `export let Config` + `apply()` 内赋值，
+  理由写的是「live binding 会更新导入方」——但那正是错的地方。`vendor/cordis/src/registry.ts:326`
+  在 `registry.plugin()` 被调用的瞬间就把 `Config: plugin.Config` **快照**进 `fiber.runtime`，
+  而 `vendor/loader/src/config/entry.ts:271` 是先 `unwrapExports` 再立刻 `registry.plugin(...)`，
+  `apply()` 永远晚于这次快照。ESM live binding 更新的是模块命名空间，宿主缓存的 `runtime.Config`
+  不会重读 → 设置命名空间没有 schema → 页面跳过，无提示。
+  现在改为 `export const Config`，在**模块加载期**同步求值。
+- **锚点改为可从插件内部自证的两处**：`DSH_INSTALL_DIR`（且该目录 manifest 的 `name` 必须是
+  `@deepseek-ai/dsh`——环境变量会被子进程继承，可能指向已删除的 checkout）与
+  `walkToDsh(process.argv[1])`（向上 12 跳找 manifest 匹配目录）。去掉了原来锚在 profile
+  `package.json` 的做法：它在 `link:` 安装下同样不可靠，而且 profile 只是宿主的一个参数，
+  不是安装位置。**明确不猜 `resources/app.asar` 之类的路径。**
+- **同步面板在休眠态报「HTTP 404」**：宿主里没装 `dsh-global-todo` 时本插件不注册 HTTP 路由，
+  面板拉 `/connectors` 收到的 404 被原样显示成失败。现在 404 单独识别为休眠态，提示
+  「宿主里没有安装 dsh-global-todo，本插件当前不启用」。
+
+### Docs
+
+- `changelog/bugs.md` 第 6 节重写「根因三」：完整记下这一类错误踩了两遍（先 `await import`、
+  后 live binding），两次都是「单测全绿、装机不出现」，并补上唯一能区分「加载期」与
+  「apply 期」的验收方法——读临时宿主启动图里本包行的 `config` 段、以及
+  `POST /api/settings/describe` 的 `namespaces`。
+
+### Tests
+
+- Node: 197 passing（新增一例：404 必须被读成休眠态而不是 HTTP 失败）。
+- `scripts/ssr-check.mjs` → `VERDICT ok (zh/en) slots=global-todo-connector fields=2`。
+- `scripts/host-schema-check.mjs --profile ~/.dsh/profiles/web` → `CONFIG_AT_IMPORT ok`、
+  `RUNTIME_CONFIG ok`、`FIELDS 9`。
+- 临时宿主（`DSH_HOME=/tmp/gtcv`，端口 41000）启动图出现 `"config":{...}` 段，
+  `POST /api/settings/describe` 返回 `{"ns":"global-todo-connector","applies":"live",...}`，
+  浏览器实机（CDP）在「设置 → 通用」左侧导航看到「全局待办连接器」并展开完整表单。
+
 ## [0.3.0] — 2026-12-04 — v1.3: 配置页按官方契约重写
 
 设置页从「本地能渲染、装机不出现」改成「按 DSH 的三条官方契约注册」。前两版的写法在
@@ -22,11 +62,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **不再 require Harness 的 Client 包**：删掉 `@deepseek-ai/dsh-client-ui-primitives` 与
   `@deepseek-ai/dsh-client-store` 的 `require`（`references/practices.md` 明令禁止：它们随版本
   变动，且组件抛错会清空整个 slot）。表单控件、开关、密码框、store 全部自绘，只 require `react`。
-- **Host 侧 `Config` 改为 live binding**：`export let Config` + `apply` 内
-  `initConfig(profileDirOf(ctx), logger)`，用 `createRequire(profileDir/package.json)` 解析
-  schemastery。原有的模块级顶层 await 在 `link:` 安装下解析不到（realpath 从插件真实路径爬升，
-  不经过 profile 的 `node_modules`），失败时 `Config` 恒为 `undefined`，设置页永远不会出现。
-  解析失败现在各有独立 warn，不再静默降级。
+- **Host 侧 `Config` 不再用模块级顶层 await**：`link:` 安装下 realpath 从插件真实路径爬升、
+  不经过 profile 的 `node_modules`，`await import` 必然失败、`Config` 恒为 `undefined`。
+  0.3.0 先改成了 live binding（`export let` + `apply` 内赋值）——**这个方向是错的，0.3.1 已推翻**，
+  原因见上：宿主在调用 `registry.plugin()` 时就快照了 `Config`。
 
 ### Changed
 
