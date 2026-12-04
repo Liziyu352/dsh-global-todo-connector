@@ -118,6 +118,26 @@ test('the run log stays bounded', async (t) => {
   assert.equal(typeof log, 'string')
 })
 
+test('the run log keeps a sample of skipped records, not the whole roster', async (t) => {
+  const { dir, manager: registry } = await manager(t)
+  // Ten finished records the local list has never seen: each run skips all ten.
+  const remote = path.join(dir, 'remote.json')
+  const payload = Array.from({ length: 10 }, (_, index) => ({
+    id: `r-${index}`,
+    title: `已完成 ${index}`,
+    status: 'completed',
+    updatedAt: 1700000000000,
+  }))
+  await writeFile(remote, JSON.stringify(payload), 'utf8')
+  await registry.writeConnector('demo', CONNECTOR.replace('run: "echo \'[]\'"', `run: "cat ${remote}"`))
+  const report = await registry.sync('demo')
+  // The caller still gets every skipped record: this bound is about the file.
+  assert.equal(report.parts[0].skipped.length, 10)
+  const runs = await registry.lastRuns('demo', 1)
+  assert.equal(runs[0].report.parts[0].skipped.length, 3)
+  assert.equal(runs[0].report.parts[0].skippedTotal, 10)
+})
+
 test('status reports paths, store and connectors', async (t) => {
   const { manager: registry } = await manager(t)
   await registry.writeConnector('demo', CONNECTOR)

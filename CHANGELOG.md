@@ -4,6 +4,23 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-12-04 — 运行日志不再被同一批跳过记录灌满
+
+### Fixed
+
+- **`runs.jsonl` 每轮把整份跳过清单重写一遍。** 每 5 分钟一次定时同步，每次把
+  34 条「远端已完成，不作为新待办导入」逐条写进日志——同样的 34 条，永远一样。
+  444 轮之后文件 1.9 MB，单行最大 4953 字节，真正需要读的那一行被埋掉了。
+  现在持久化的报告只保留 `skipped` 前 3 条作为样本，另加 `skippedTotal` 记真实条数；
+  **返回给调用方的报告不受影响**（手动同步仍然列出每一条），改动只针对写盘的副本，
+  本地日志与 hub 镜像共用同一份压缩结果。
+- **日志裁剪阈值从「500 行 × 400 字节」的猜测改成真实字节预算**（2 MiB）。原启发式在
+  单行可达 5 KB 时等于永不裁剪，等于没有上限。
+
+### Tests
+
+- Node: 198 passing（新增一例：10 条跳过记录 → 报告里 10 条、日志里 3 条 + `skippedTotal: 10`）。
+
 ## [0.3.1] — 2026-12-04 — 配置页真的出现了
 
 0.3.0 把三处装配错误修掉，单测全绿、无头验收也全绿，但真实宿主里仍然没有配置页。原因在
