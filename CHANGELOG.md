@@ -4,6 +4,52 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-04 — v1.3: 配置页按官方契约重写
+
+设置页从「本地能渲染、装机不出现」改成「按 DSH 的三条官方契约注册」。前两版的写法在
+单测里全绿，但在真实宿主里从未出现过——原因不是渲染，而是装配。
+
+### Fixed
+
+- **客户端 bundle 从未物化**：`package.json` 的 `dsh.client.inject` 写的是 cordis **服务名**
+  （`slots`/`locale`/`configForms`），而它要的是**包名**（`system.ts:272` 用 `graphRows.get(packageName)`
+  查依赖边，查不到静默跳过）。依赖边全部落空，bundle 不进入启动图，页面上什么都不会有，
+  也不会有任何报错。现在声明 `@deepseek-ai/dsh-client-locale`、
+  `@deepseek-ai/dsh-client-ui-renderer`、`@deepseek-ai/dsh-client-ui-settings`。
+- **`apply` 与设置传输层抢跑**：模块导出的 cordis `inject` 少了 `configForms`，`apply` 可能在
+  服务就绪前执行，`ctx.get('configForms')` 拿到 `undefined` 后按「Host-only profile」静默早退。
+  现在 `inject: ['slots', 'locale', 'configForms']`，让它等。
+- **不再 require Harness 的 Client 包**：删掉 `@deepseek-ai/dsh-client-ui-primitives` 与
+  `@deepseek-ai/dsh-client-store` 的 `require`（`references/practices.md` 明令禁止：它们随版本
+  变动，且组件抛错会清空整个 slot）。表单控件、开关、密码框、store 全部自绘，只 require `react`。
+- **Host 侧 `Config` 改为 live binding**：`export let Config` + `apply` 内
+  `initConfig(profileDirOf(ctx), logger)`，用 `createRequire(profileDir/package.json)` 解析
+  schemastery。原有的模块级顶层 await 在 `link:` 安装下解析不到（realpath 从插件真实路径爬升，
+  不经过 profile 的 `node_modules`），失败时 `Config` 恒为 `undefined`，设置页永远不会出现。
+  解析失败现在各有独立 warn，不再静默降级。
+
+### Changed
+
+- **座位收敛为三处**（用户规范）：左下角设置页（`settings.section`，默认开）、插件详情页
+  （`plugins.row.config`，默认关）、左侧标签栏（`main` + `sidebar.panellist`，默认关）。三个开关
+  本身是 `.volatile()` 字段，能从它们控制的页面里改；三座全关时强制保留设置页并显示提示，
+  不给自己留「关掉后再也点不回来」的自隐藏陷阱。
+- 座位开关改从 `ctx.config.resolveConfigByPackage('dsh-global-todo-connector')` 读取（键是**包名**），
+  并订阅变化，改开关即时生效、无需重载页面。
+
+### Docs
+
+- `changelog/bugs.md` 第 6 节重写：把「设置页不出现」拆成装配层的两条（bundle 未物化、
+  `apply` 抢跑）与 schema 层的一条（live binding），并记下两套 id（包名 / 条目 id）的区分。
+
+### Tests
+
+- Node: 196 passing（was 188；`test/client.test.mjs` 重写为 15 例，require 桩只放行 `react`，
+  渲染器递归展开函数组件后才断言文本）。
+- 无头验收：`scripts/ssr-check.mjs`（skill）→ `VERDICT ok (zh/en) slots=global-todo-connector fields=2`；
+  `scripts/host-schema-check.mjs` 自身调用了当前 schemastery 已不存在的 `describe()`，改用
+  `packages/settings/settings/src/schema.ts` 的 `volatileForm` 同款遍历复核 → 13 个 volatile 字段全部命中。
+
 ## [0.2.0] — 2026-12-03 — v1.2: 定时同步真正生效 + 一键同步
 
 修掉三个让「自动化同步」名不副实的缺陷，并补上一直缺的两件事：能写 crontab、能在 GUI 里点一下同步。

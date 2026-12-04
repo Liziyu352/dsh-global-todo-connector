@@ -112,20 +112,78 @@ const keyOf = (field) => connector.mapping.pull[field]?.path || field
 
 ## 设置页怎么都不出现
 
-**现象.** 插件装好、宿主重启过，插件配置页里没有「全局待办连接器」。
+**现象.** 插件装好、宿主重启过，「设置 → 通用」里没有「全局待办连接器」。控制台不报错，`/health`
+正常，工具和路由都能用，只有配置界面缺席。
 
-**根因（两层，都已修）.**
+**为什么难查.** 三个阶段各有一套「静默」：bundle 没进启动图 → 浏览器根本不会请求它；`apply`
+提前执行 → 服务拿不到就按「Host-only profile」早退；`Config` 解析失败 → 设置命名空间没有 schema，
+页面直接跳过。三者都不抛、都不打日志，症状完全一样。
 
-第一层：**DSH 的 exact 路由表只按 path 键控**（`packages/host/webserver/src/index.ts` 的 `table.set(route.path, route)`）。给同一个 path 注册两个 method 会抛 `duplicate exact route`，而且是整批注册中断——12 条路由一条都没上。表现是 `curl /api/global-todo-connector/health` 直接 404。
-修法：一个 path 一条路由，handler 内部按 `request.method` 分发，未列出的 method 统一 405。
+**根因一：客户端 bundle 从未物化（`dsh.client.inject` 写的是服务名，要的是包名）.**
 
-第二层：**路由默认要 cookie 鉴权**。DSH 的 `WebAuthPolicy` 默认 `required`，无凭据的本地 `curl` 会拿到纯文本 `unauthorized`；而连接器平台的意义就是从脚本调用。
-修法：每条路由显式 `auth: 'anonymous'`，handler 内部自己做 loopback 校验（peer 地址 + `Host` 头 + `sec-fetch-site`）。这不是放松安全，是**把校验放在能表达真实意图的地方**。
+`package.json` 原来写 `"inject": ["slots", "locale", "configForms"]`——这是 cordis 的**服务名**。
+客户端装机图按**包名**拉依赖边：
 
-第三层（本地 link 安装特有）：设置页需要宿主 settings 服务提供我们的 Config schema，而 schema 需要 `@deepseek-ai/schemastery` 从**包的真实路径**解析得到——`link:` 安装时插件是符号链接，Node 的 ESM 解析会先 realpath 再向上找 `node_modules`，找不到 profile 里的那一份。
-修法：`schemastery` 声明成 `dependencies`（不是 peer），装进插件自己的 `node_modules`；同时 `schema.js` 用顶层 await + try/catch，解析失败时 `Config = undefined`，插件照常工作，只是没有设置页。`dsh_connector_status` 的 `config.schema` 字段会如实报告这个状态。
+```ts
+// packages/client/modules/src/client/system.ts:272
+for (const packageName of row.inject) {
+  const dependency = this.graphRows.get(packageName)   // undefined → 静默跳过
+```
 
-**钉住它的测试.** `test/routes.test.mjs`（17 个 case：路由数量与去重、405、loopback 围栏四例）、`test/index.test.mjs`（座位注册、`Config` re-export）、`test/client.test.mjs`（座位开关、inject face 形状）。
+三个名字一个都命中不了，依赖边全部落空。bundle 不进入启动图，页面上什么都不会出现，也不会报
+`bundle <url> loaded without registering`（那条只在真的加载了但 id 不对时才有）。
+修法：声明包名——`@deepseek-ai/dsh-client-locale`（`locale` 服务）、
+`@deepseek-ai/dsh-client-ui-renderer`（`slots` 服务，`SlotRegistry`）、
+`@deepseek-ai/dsh-client-ui-settings`（`configForms` 服务）。
+
+这里有个容易踩的对称陷阱：**同一份代码里有两套 inject，语义不同**。模块导出的
+`export const inject` 是 cordis 服务名（`ui-settings-shell` 就是 `['slots','locale','configForms']`），
+`package.json` 的 `dsh.client.inject` 是包名。写反了不会报错，只会什么都不发生。
+
+**根因二：`apply` 与设置传输层抢跑（模块 inject 少了 `configForms`）.**
+
+`apply` 里第一句是 `const forms = ctx.get('configForms')`，拿不到就 `return`——本意是照顾
+Host-only profile（那里确实没有这个服务）。但导出的 `inject` 只写了 `['slots','locale']`，
+Cordis 不会为缺失的服务推迟 `apply`，于是正常 Web profile 里也可能先跑到，然后被自己的
+早退逻辑吃掉。
+修法：`inject` 补上 `configForms`。**把「服务缺失」当正常分支，就必须同时声明依赖**——否则
+那个分支会把真实的竞态伪装成预期情况。早退保留，但它现在只在真的没有该服务时发生。
+
+**根因三：`Config` 用模块级顶层 await 解析 schemastery，在 `link:` 安装下必然失败.**
+
+```js
+const z = await import('@deepseek-ai/schemastery').catch(() => undefined)  // 旧写法
+```
+`link:` 安装时插件是符号链接，ESM 会**先 realpath 再向上找 `node_modules`**：解析起点变成
+`/home/<user>/dsh-global-todo-connector/lib/`，一路爬到 `/`，永远不经过 profile 的
+`node_modules`。实测：在 profile 目录里 `import('dsh-global-todo-connector')` 同样拿不到——
+因为 bare specifier 经 `exports` 解析后仍是那个真实路径。结果 `Config === undefined`，
+settings 服务没有 schema 可投影，页面跳过本插件，无提示。
+
+修法两步：
+1. `export let Config`（live binding）+ `apply` 首行 `initConfig(profileDirOf(ctx), logger)`，
+   用 `createRequire(join(profileDir,'package.json'))('@deepseek-ai/schemastery')` 解析——
+   锚点是 profile 的 `package.json`，不是插件自己。
+2. `schemastery` 声明为 `dependencies`（不是 peer），让 npm 安装形态下插件自己也有副本。
+
+**钉住它的测试.** `test/client.test.mjs`（15 例：require 桩只放行 `react`，其它一律
+`unexpected require`——这一条就能挡住重新引入 Harness Client 包；模块 id === 包名；默认只注册
+设置页座位；`inject` 含 `configForms`）、`test/index.test.mjs`（`Config` 从入口 re-export、
+座位字段在 schema 里）、`test/routes.test.mjs`（17 例：路由去重与 405、loopback 围栏）。
+
+**无头验收（不进浏览器就能判定成败）.**
+- `scripts/ssr-check.mjs`（skill 自带）→ `VERDICT ok (zh/en) slots=global-todo-connector fields=2`，
+  zh/en 各渲染约 10.6 KB / 11.6 KB，无 React warning。它在改写前抓到的是真问题：
+  `VERDICT FAIL BUNDLE: the factory threw: unexpected require: @deepseek-ai/dsh-client-ui-primitives`。
+- `scripts/host-schema-check.mjs` **自身已损坏**（调 `schema.describe()`，当前 schemastery 无此方法
+  → `TypeError: S.describe is not a function`）。用 `packages/settings/settings/src/schema.ts`
+  的 `volatileForm` 同款遍历（`meta.volatile` → `dict` → `inner` → `list`）转录后复核 →
+  13 个 volatile 字段全部命中。
+
+**另一条教训：`curl` 拿不到 client.js 不能证明 bundle 没进图.** `/plugins` 只服务已宣告的 combo
+或当前 revision 的 chunk（`packages/client/modules/src/index.ts` 的 `bundleResource`），
+随手构造的 URL 一律 404。判定「有没有加载」要看浏览器控制台的
+`bundle <url> loaded without registering` 或设置页本身，别看 curl。
 
 ---
 
