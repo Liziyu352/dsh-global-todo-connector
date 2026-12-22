@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] — 2026-12-22 — push 与回拉互认：不再产生重复待办
+
+- **Bug**：pushScope=`shared` 下 Agent 新增的无标签待办推送到下游后，push 只能记下 `remoteId: ""`（`task import` 不回传新 id）。下一次 pull 按标题恢复时只索引带 `client:<name>` 标签的本地待办，找不到这条 → 新建一份只有标题的副本，原本本地的描述、链接、来源会话全部丢失。表现就是同一条待办在列表里出现两次、一边有 `client:taskwarrior` 一边没有。
+- **Fix**：pull 的标题恢复新增「已推送但未认领 remoteId」索引——凡是 `state.links[id].remoteId === ""` 的本地待办，都能按精确标题与回拉的远端记录重新挂上，并写回真实 remoteId，而不是复制一条。
+- 测试：`test/engine.test.mjs` 新增 re-attach 用例（218 pass）。
+- 数据修复：本机 t-fdf57c4a / t-c9349d47 重复已合并（保留 t-fdf57c4a，补 `client:taskwarrior` 标签，state links 指向 TW uuid），Hub 与本地一致。
+
 ## [2.0.0] — 2026-12-22 — v2：Hub 中央待办库 + 本地回写
 
 ### Added

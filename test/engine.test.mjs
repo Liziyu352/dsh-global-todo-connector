@@ -353,6 +353,49 @@ test('pull recovers the mapping by title when the state file is lost', async (t)
   assert.equal((await store.all()).length, 1)
 })
 
+test('pull re-attaches a pushed todo whose remoteId was not learned instead of duplicating it', async (t) => {
+  const { stateDir, store, remote } = await workspace(t)
+  const engine = createEngine({ store, stateDir, now: () => 1000 })
+  // Agent-added todo with no connector tag, pushed once under pushScope=shared:
+  // push() records the link with an empty remoteId (the downstream did not
+  // report the new id back). The next pull sees the stored record by title.
+  await store.update((doc) => ({
+    next: [
+      createTodoRecord({
+        id: 't-1',
+        title: 'agent todo',
+        tags: [],
+        createdAt: 1,
+        now: 1,
+      }),
+    ],
+    result: null,
+  }))
+  await saveState(path.join(stateDir, 'demo.state.json'), {
+    version: 1,
+    links: {
+      't-1': {
+        remoteId: '',
+        localUpdatedAt: 1,
+        remoteUpdatedAt: 0,
+        localStatus: 'open',
+        remoteStatus: 'open',
+        lastSyncedAt: 1,
+      },
+    },
+    lastRun: null,
+    lastResult: null,
+  })
+
+  const report = await engine.pull(await remote([RECORD({ title: 'agent todo', updatedAt: 1700000000001 })]))
+  assert.equal(report.created.length, 0, 'the pushed todo should be re-attached, not duplicated')
+  const todos = await store.all()
+  assert.equal(todos.length, 1)
+  assert.equal(todos[0].id, 't-1')
+  const saved = JSON.parse(await readFile(path.join(stateDir, 'demo.state.json'), 'utf8'))
+  assert.equal(saved.links['t-1'].remoteId, 'r1')
+})
+
 test('pull skips records beyond maxPull', async (t) => {
   const { dir, stateDir, store } = await workspace(t)
   const engine = createEngine({ store, stateDir, now: () => 1000 })
