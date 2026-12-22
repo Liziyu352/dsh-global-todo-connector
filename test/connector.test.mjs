@@ -40,6 +40,7 @@ test('parses a minimal connector and fills every default', () => {
   assert.equal(connector.connector.enabled, false)
   assert.equal(connector.connector.direction, 'pull')
   assert.equal(connector.connector.conflict, 'newer')
+  assert.equal(connector.connector.pushScope, 'shared')
   assert.equal(connector.connector.schedule.everyMinutes, 15)
   assert.equal(connector.connector.schedule.onBoot, false)
   assert.equal(connector.connector.limits.maxPull, 200)
@@ -52,6 +53,7 @@ test('parses a minimal connector and fills every default', () => {
   assert.deepEqual(connector.mapping.pull.title.map, {})
   assert.equal(connector.mapping.push, null)
   assert.equal(connector.tag, 'client:demo')
+  assert.equal(connector.pushScope, 'shared')
   assert.equal(connector.requiresPull, true)
   assert.equal(connector.requiresPush, false)
 })
@@ -102,6 +104,38 @@ test('rejects unknown enums with the offending field', () => {
     () => parseConnector(MINIMAL.replace('name: demo\n', 'name: demo\n  direction: sideways\n')),
     (error) => error instanceof ConnectorError && /direction/.test(error.message),
   )
+})
+
+test('normalizes pushScope to owned / shared / all and defaults to shared', () => {
+  for (const scope of ['owned', 'shared', 'all']) {
+    const connector = parseConnector(MINIMAL.replace('name: demo\n', `name: demo\n  pushScope: ${scope}\n`))
+    assert.equal(connector.connector.pushScope, scope)
+    assert.equal(connector.pushScope, scope)
+  }
+  assert.equal(parseConnector(MINIMAL).connector.pushScope, 'shared')
+  assert.equal(parseConnector(MINIMAL).pushScope, 'shared')
+})
+
+test('rejects an unknown pushScope with the allowed list', () => {
+  assert.throws(
+    () => parseConnector(MINIMAL.replace('name: demo\n', 'name: demo\n  pushScope: everything\n')),
+    (error) =>
+      error instanceof ConnectorError &&
+      /pushScope/.test(error.message) &&
+      /owned/.test(error.message) &&
+      /shared/.test(error.message) &&
+      /all/.test(error.message),
+  )
+})
+
+test('serializes a non-default pushScope and omits the default', () => {
+  const owned = parseConnector(MINIMAL.replace('name: demo\n', 'name: demo\n  pushScope: owned\n'))
+  const text = stringifyConnector(owned)
+  assert.match(text, /pushScope: owned/)
+  const again = parseConnector(text)
+  assert.equal(again.connector.pushScope, 'owned')
+  assert.equal(again.pushScope, 'owned')
+  assert.doesNotMatch(stringifyConnector(parseConnector(MINIMAL)), /pushScope/)
 })
 
 test('normalizes field specs with status and priority maps', () => {

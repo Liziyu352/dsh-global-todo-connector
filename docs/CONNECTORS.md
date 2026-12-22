@@ -76,11 +76,22 @@ mapping:
 | `enabled` | 布尔 | 否 | **`false`** | 是否参与**定时**同步。显式调用 `dsh_connector_sync` 不受它限制 |
 | `direction` | 枚举 | 否 | `pull` | `pull` / `push` / `both` |
 | `conflict` | 枚举 | 否 | `newer` | `newer` / `remote` / `local` |
+| `pushScope` | 枚举 | 否 | `shared` | 哪些本地待办会被 push：`owned` / `shared` / `all`，见下方说明 |
 | `schedule.everyMinutes` | 整数 | 否 | `15` | `0`–`10080`。`0` 表示不定时，只能手动触发 |
 | `schedule.onBoot` | 布尔 | 否 | `false` | 插件启动后延迟约 3 秒跑一次 |
 | `watcher` | 枚举 | 否 | 空 | 唯一合法值 `hub`（v2）：把定时调度权交给 hub 的 task-watcher，本机不再设定时器。**强制要求 `everyMinutes: 0`**，否则校验报「避免双重触发」；插件启动时向 hub 注册订阅（到期抢租约后回调本机 sync 接口）。需要插件已配置 hub |
 | `limits.maxPull` | 整数 | 否 | `200` | 单次 pull 最多处理多少条远端记录（`1`–`2000`） |
 | `limits.maxPush` | 整数 | 否 | `200` | 单次 push 最多推送多少条本地待办（`1`–`2000`） |
+
+`pushScope` 决定哪些本地待办参与 push（默认 `shared`）：
+
+| 值 | 推送范围 |
+| --- | --- |
+| `owned` | 只推带本连接器 `client:<name>` 标签的本地待办（v1 旧行为） |
+| `shared`（默认） | 带本连接器 `client:<name>` 标签的待办，以及**不带任何 `client:*` 标签**的待办（Agent 用 `global_todo_add` 新建的、hub 同步来的都算） |
+| `all` | 所有本地待办，包括带其他连接器 `client:<other>` 标签的待办 |
+
+无论取哪个值，带 `inbox` 标签的待办都不会被推送。
 
 ### 3.1 `direction`
 
@@ -166,7 +177,7 @@ schedule:
 每条拉下来的待办会被打上这些标签：
 
 ```
-client:<client.name>   连接器所有者标签，push 时靠它筛选「这条待办归我管」
+client:<client.name>   连接器所有者标签，push 时按 pushScope 判断归属（默认 shared 也会推不带任何 client:* 标签的待办）
 <client.tags 里的每一条>
 <远端记录自己映射出来的 tags>
 project:<client.project>   如果配了 project
@@ -524,7 +535,10 @@ mapping:
 
 `push`（同样在锁外执行）：
 
-1. 扫所有带 `client:<name>` 标签的本地待办；
+1. 按 `connector.pushScope`（默认 `shared`）筛选候选：
+   - `owned`：只选带 `client:<name>` 标签的本地待办；
+   - `shared`：带 `client:<name>` 标签的，或**不带任何 `client:*` 标签**的本地待办（Agent 新建、hub 同步来的都算）；
+   - `all`：所有本地待办，包括带其他连接器 `client:<other>` 标签的；
 2. 其中「从没推过」或「`updatedAt` 比上次同步水位线新」的，才进候选；
 3. 带 `inbox` 标签的**不推**（收件箱里还没整理的东西不上传）；
 4. 按 `limits.maxPush` 截断；
@@ -856,6 +870,7 @@ mapping:
 connector.name：只能包含小写字母、数字、点、下划线和短横线，并以字母或数字开头
 connector.direction：只能是 pull / push / both
 connector.conflict：只能是 newer / remote / local
+connector.pushScope：只能是 owned / shared / all
 connector.schedule.everyMinutes：必须是 0–10080 之间的整数
 connector.limits.maxPull：必须是 1–2000 之间的整数
 client.executor.kind：只能是 cmd / rest

@@ -165,7 +165,7 @@ tail -5 ~/.dsh/global-todo-connector/runs.jsonl
 | 区块 | 作用 |
 | --- | --- |
 | **同步** | 连接器列表 + 每行一个「同步」按钮 + 一个「全部同步」。每行显示方向、下次自动运行时刻、上次结果 |
-| **配置表单** | 存储路径、数据目录、hub 地址/实例名/超时/令牌、`fileProxy`、三个开关（工具 / HTTP 路由 / 定时调度） |
+| **配置表单** | 存储路径、数据目录、hub 地址/实例名/超时/令牌、镜像开关与间隔、`fileProxy`、三个开关（工具 / HTTP 路由 / 定时调度） |
 
 **如果左侧分组里没有「全局待办连接器」**，按这个顺序查：
 
@@ -211,15 +211,20 @@ hub 在**旁边**，不在数据链路里：todos.json 和外部系统之间的�
 
 垂直方向的数据流只有一条：**远端记录 → 映射 → 本地待办 → 映射 → 远端记录**。中间没有队列、没有中间库、没有额外进程。
 
-### v2：hub 也可以站在数据链路里（全部可选）
+> 上面描述的是 v1 默认形态（hub 只共享 YAML 和运行历史，不碰待办）。v2 起 hub 还可以作为**待办中央库**站在数据链路里，见下一节。
 
-上面的描述是 v1 的默认形态。v2 给 hub 增加了三个代理能力，每项都是显式 opt-in、不配 hub 时行为与 v1 完全一致：
+### v2：hub 作为中央待办库（全部可选）
+
+v2 给 hub 增加了四个能力，每项都是显式 opt-in、不配 hub 时行为与 v1 完全一致：
 
 | 能力 | 开关 | 作用 |
 | --- | --- | --- |
 | file-manager | `config.fileProxy: hub` | todos.json 的读写改走 hub（revision CAS，多实例安全），插件侧 `lib/fileproxy.js` 与本地 store 同接口；hub 缺失时 fail-fast 不静默回落 |
+| 本地回写镜像 | `config.hub.mirror`（默认 `true`，只要配了 `hub.url` 就启用） | 每 `hub.mirrorIntervalMs`（默认 15s）把 hub 中央 `todo-store` 与本机 `todos.json` 双向对账：按 `id` 合并、`updatedAt` 新者胜、平局 hub 胜；CAS 冲突自动重读重合并。上游 dsh-global-todo 只认本地文件，镜像让它的增删改也能进 hub，把 hub 上的变更写回本地 |
 | request 代理 | 连接器里 `executor.via: hub` | REST 出站请求经 hub 转发：SSRF 防护、`${secret:ALIAS}` 在 hub 侧解析（明文令牌不进 harness 进程）、限流与审计 |
 | task-watcher | 连接器里 `watcher: hub` | 定时调度权交给 hub：到期抢租约后回调本机 sync 接口，本插件不再设本地定时器（强制 `everyMinutes: 0` 防双重触发） |
+
+多机部署时每台 DSH 的镜像各自与 hub 对账即可：Agent 在本机新增的待办经镜像进 hub，另一台实例拉回本地，再经各自的连接器推给下游（TaskWarrior 等）。连接器的 `pushScope`（`owned` / `shared` / `all`，默认 `shared`）决定哪些本地待办会被推送：`shared` 会推送本连接器名下的待办，以及**不带任何 `client:*` 标签**的新增待办（Agent 添加、hub 同步来的都算），`inbox` 标签永远不推。
 
 设计文档与实现细节见 [docs/DESIGN-v2.md](docs/DESIGN-v2.md)；hub 侧的 API 表见 [hub/README.md](hub/README.md)。
 
@@ -233,7 +238,8 @@ hub 在**旁边**，不在数据链路里：todos.json 和外部系统之间的�
 | **只读写它的 JSON 存储** | 直接操作 `todos.json`（schema version 2），遵守它的原子写和 `todos.json.lock` 跨进程锁约定 |
 | **不改它的 HTTP 路由** | 不使用、也不修改 `/api/global-todo/*`。为什么不走 HTTP，见 [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-为什么不调-dsh-global-todo-的-http-api) |
 | **不碰它的界面** | 没有 UI 注入。同步结果通过工具输出、`runs.jsonl` 和 HTTP 接口暴露 |
-| **待办的多机同步不归它管** | 那是上游自己的 `sync.dir` 功能；本插件的 hub 只共享连接器定义 |
+| **待办的多机同步** | v2 可选经 hub 中央库 + 镜像在多台 DSH 之间同步（见上一节）；不配 hub 时仍是本机单机 |
+| **推送范围** | 连接器 `pushScope` 默认 `shared`：本连接器名下 + 无任何 `client:*` 标签的本地待办都会被推送（Agent 新增的待办不必手动打标签）；`owned` 还原 v1「只推自己标签」的行为 |
 
 用一个比喻：上游管**清单**，本插件管**清单和外部世界之间的搬运**。两者的存储是同一个文件，所以 `todos.json` 是唯一的真相来源。
 
@@ -287,7 +293,7 @@ curl -s -X POST http://127.0.0.1:3080/api/global-todo-connector/sync \
 ## 开发
 
 ```bash
-npm test                 # 135 个单元测试（连接器、引擎、路由、存储、YAML…）
+npm test                 # 217 个单元测试（连接器、引擎、镜像、路由、存储、YAML…）
 npm run test:hub         # hub 的 pytest
 ```
 

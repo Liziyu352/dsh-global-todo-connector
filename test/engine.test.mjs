@@ -53,14 +53,14 @@ client:
 }
 
 /** A connector whose push writes its stdin to a file we can read back. */
-function captureConnector(outFile, { direction = 'both', extra = '' } = {}) {
+function captureConnector(outFile, { direction = 'both', extra = '', pushScope = '' } = {}) {
   const text = `
 version: 1
 connector:
   name: demo
   enabled: true
   direction: ${direction}
-client:
+${pushScope ? `  pushScope: ${pushScope}\n` : ''}client:
   name: demo
   executor:
     kind: cmd
@@ -390,7 +390,7 @@ test('dryRun reports what would change and writes nothing', async (t) => {
   assert.equal((await store.all()).length, 0)
 })
 
-test('push sends only tagged, locally-changed, non-inbox todos', async (t) => {
+test('pushScope defaults to shared: sends own-tagged and untagged todos, skips other connectors and inbox', async (t) => {
   const { dir, stateDir, store } = await workspace(t)
   const out = path.join(dir, 'pushed.json')
   const connector = captureConnector(out)
@@ -398,8 +398,40 @@ test('push sends only tagged, locally-changed, non-inbox todos', async (t) => {
   await store.update((doc) => ({
     next: [
       createTodoRecord({ id: 't-1', title: 'ours', tags: ['client:demo'], createdAt: 1, now: 1 }),
-      createTodoRecord({ id: 't-2', title: 'theirs', tags: ['other'], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-2', title: 'theirs', tags: ['client:other'], createdAt: 1, now: 1 }),
       createTodoRecord({ id: 't-3', title: 'inbox', tags: ['client:demo', 'inbox'], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-4', title: 'agent', tags: [], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-5', title: 'agent-tagged', tags: ['work'], createdAt: 1, now: 1 }),
+    ],
+    result: null,
+  }))
+
+  const engine = createEngine({ store, stateDir, now: () => 2000 })
+  const report = await engine.push(connector)
+  assert.equal(report.candidates, 3)
+  assert.equal(report.pushed, 3)
+
+  const sent = JSON.parse(await readFile(out, 'utf8'))
+  assert.deepEqual(sent.map((item) => item.title).sort(), ['agent', 'agent-tagged', 'ours'])
+  // No `mapping.push` and an identity pull mapping: the outgoing keys are the
+  // pull paths themselves, so the title travels as `title`. v1.2 derives the
+  // payload from the pull mapping instead of hardcoding remote field names —
+  // see lib/engine.js buildDefaultPushPayload.
+  const ours = sent.find((item) => item.title === 'ours')
+  assert.equal(ours.description, undefined, 'an empty description is omitted, not sent as an empty string')
+  assert.equal(ours.tags.includes('client:demo'), true)
+})
+
+test('pushScope=owned only pushes todos carrying the connector tag', async (t) => {
+  const { dir, stateDir, store } = await workspace(t)
+  const out = path.join(dir, 'pushed.json')
+  const connector = captureConnector(out, { pushScope: 'owned' })
+
+  await store.update((doc) => ({
+    next: [
+      createTodoRecord({ id: 't-1', title: 'ours', tags: ['client:demo'], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-2', title: 'agent', tags: [], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-3', title: 'other', tags: ['client:other'], createdAt: 1, now: 1 }),
     ],
     result: null,
   }))
@@ -408,16 +440,51 @@ test('push sends only tagged, locally-changed, non-inbox todos', async (t) => {
   const report = await engine.push(connector)
   assert.equal(report.candidates, 1)
   assert.equal(report.pushed, 1)
-
   const sent = JSON.parse(await readFile(out, 'utf8'))
-  assert.equal(sent.length, 1)
-  // No `mapping.push` and an identity pull mapping: the outgoing keys are the
-  // pull paths themselves, so the title travels as `title`. v1.2 derives the
-  // payload from the pull mapping instead of hardcoding remote field names —
-  // see lib/engine.js buildDefaultPushPayload.
-  assert.equal(sent[0].title, 'ours')
-  assert.equal(sent[0].description, undefined, 'an empty description is omitted, not sent as an empty string')
-  assert.equal(sent[0].tags.includes('client:demo'), true)
+  assert.deepEqual(sent.map((item) => item.title), ['ours'])
+})
+
+test('pushScope=all pushes every local todo, including other connectors', async (t) => {
+  const { dir, stateDir, store } = await workspace(t)
+  const out = path.join(dir, 'pushed.json')
+  const connector = captureConnector(out, { pushScope: 'all' })
+
+  await store.update((doc) => ({
+    next: [
+      createTodoRecord({ id: 't-1', title: 'ours', tags: ['client:demo'], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-2', title: 'other', tags: ['client:other'], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-3', title: 'agent', tags: [], createdAt: 1, now: 1 }),
+      createTodoRecord({ id: 't-4', title: 'inbox', tags: ['client:demo', 'inbox'], createdAt: 1, now: 1 }),
+    ],
+    result: null,
+  }))
+
+  const engine = createEngine({ store, stateDir, now: () => 2000 })
+  const report = await engine.push(connector)
+  assert.equal(report.candidates, 3)
+  assert.equal(report.pushed, 3)
+  const sent = JSON.parse(await readFile(out, 'utf8'))
+  assert.deepEqual(sent.map((item) => item.title).sort(), ['agent', 'other', 'ours'])
+})
+
+test('inbox-tagged todos are skipped in every pushScope', async (t) => {
+  for (const pushScope of ['owned', 'shared', 'all']) {
+    const { dir, stateDir, store } = await workspace(t)
+    const out = path.join(dir, 'pushed.json')
+    const connector = captureConnector(out, { pushScope })
+    await store.update((doc) => ({
+      next: [
+        createTodoRecord({ id: 't-1', title: 'inbox-own', tags: ['client:demo', 'inbox'], createdAt: 1, now: 1 }),
+        createTodoRecord({ id: 't-2', title: 'inbox-plain', tags: ['inbox'], createdAt: 1, now: 1 }),
+      ],
+      result: null,
+    }))
+    const engine = createEngine({ store, stateDir, now: () => 2000 })
+    const report = await engine.push(connector)
+    assert.equal(report.candidates, 0, `${pushScope} must skip inbox-tagged todos`)
+    assert.equal(report.pushed, 0)
+    await assert.rejects(readFile(out, 'utf8'), { code: 'ENOENT' })
+  }
 })
 
 test('push does not resend an unchanged todo, but does resend an edited one', async (t) => {

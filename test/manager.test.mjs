@@ -322,3 +322,45 @@ test('the plugin directory is created lazily, not at import time', async (t) => 
   const after = await readdir(path.join(dir, 'plugin'))
   assert.equal(after.includes('connectors'), true)
 })
+
+test('manager builds a hub mirror only when hub.url is configured and hub.mirror is not disabled', async (t) => {
+  const { manager: withHub } = await manager(t, { hub: { url: 'http://127.0.0.1:1', timeoutMs: 200 } })
+  const enabled = await withHub.status()
+  assert.equal(enabled.mirror.enabled, true)
+  assert.equal(enabled.mirror.intervalMs, 15000)
+  assert.equal(enabled.mirror.lastError, null)
+  assert.equal(enabled.mirror.cycles, 0)
+  assert.equal(enabled.fileProxy, '')
+
+  const { manager: disabled } = await manager(t, { hub: { url: 'http://127.0.0.1:1', mirror: false, timeoutMs: 200 } })
+  const off = await disabled.status()
+  assert.equal(off.mirror.enabled, false)
+  assert.equal(off.mirror.intervalMs, 15000)
+
+  const { manager: noHub } = await manager(t)
+  const none = await noHub.status()
+  assert.equal(none.mirror.enabled, false)
+})
+
+test('mirror keeps the local store separate from a hub-proxied engine store, and hub.mirrorIntervalMs is validated', async (t) => {
+  const { manager: proxied } = await manager(t, {
+    fileProxy: 'hub',
+    hub: { url: 'http://127.0.0.1:1', timeoutMs: 200, mirrorIntervalMs: 2500 },
+  })
+  assert.equal(proxied.store.kind, 'hub-proxy')
+  assert.equal(proxied.mirror.status().enabled, true)
+  assert.equal(proxied.mirror.status().intervalMs, 2500)
+
+  await assert.rejects(
+    async () => {
+      await manager(t, { hub: { url: 'http://127.0.0.1:1', mirrorIntervalMs: 0 } })
+    },
+    (error) => error.reason === 'invalid-request' && /mirrorIntervalMs/.test(error.message),
+  )
+  await assert.rejects(
+    async () => {
+      await manager(t, { hub: { url: 'http://127.0.0.1:1', mirrorIntervalMs: -5 } })
+    },
+    (error) => error.reason === 'invalid-request' && /mirrorIntervalMs/.test(error.message),
+  )
+})

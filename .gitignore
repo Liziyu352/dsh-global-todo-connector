@@ -1,1 +1,4 @@
 node_modules/
+
+# hub file-manager 的宿主侧挂载目录：运行时数据（todos.json），不进版本库
+hub/todos/

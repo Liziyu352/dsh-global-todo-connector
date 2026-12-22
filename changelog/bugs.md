@@ -279,3 +279,30 @@ $ # 本地 t-ea96ff4f: status = done
 **教训.** 日志里最危险的不是「写得太多」，而是**等量重复**：它让文件以一种看起来正常的速率
 膨胀，同时把每一条都变得不值一读。判断标准不是「这条信息有没有用」，而是「第 288 次出现时它
 还有没有用」——有的话留下计数，没有的话第一次出现就够。
+
+---
+
+## Agent / Hub 新增的待办永远推不到下游
+
+**现象.** 用 `global_todo_add` 新增一条待办（没有 `client:taskwarrior` 标签），再 `dsh_connector_sync taskwarrior`，报告「推出 0」，TaskWarrior 里没有它。只有从 TaskWarrior pull 进来、带着 `client:taskwarrior` 标签的待办能推出去。
+
+**根因.** `lib/engine.js` 的 `push()` 候选过滤是 `todo.tags.includes(connector.tag)`，其中 `connector.tag = client:<name>`。这个标签只在 pull 新建本地待办时打上，含义是「这条是从哪个下游拉进来的」；把它同时当 push 的门槛，等于要求待办必须先去过下游才能被推去下游——Agent 新增的、或从 Hub 中央库同步来的无标签待办永远不满足。文档 `docs/CONNECTORS.md §4.2` 的 owner 规则被直接沿用到了 push 候选上。
+
+**修法.** 连接器新增 `pushScope: owned | shared | all`，默认 `shared`：
+
+- `owned`：只推带本连接器 `client:<name>` 标签的待办（旧行为）；
+- `shared`：带本连接器标签的，或**不带任何 `client:*` 标签**的待办都推（别的连接器的待办不动）；
+- `all`：全部待办。
+
+`inbox` 标签在任何 scope 下都不推。`connector.js` 归一化默认值并拒绝非法值；`engine.js` 新增 `inPushScope(todo, connector)`。
+
+**钉住它的测试.**
+- `test/engine.test.mjs` → `pushScope defaults to shared: sends own-tagged and untagged todos, skips other connectors and inbox`
+- `test/engine.test.mjs` → `pushScope=owned only pushes todos carrying the connector tag`
+- `test/engine.test.mjs` → `pushScope=all pushes every local todo, including other connectors`
+- `test/engine.test.mjs` → `inbox-tagged todos are skipped in every pushScope`
+- `test/connector.test.mjs` → 归一化默认/拒绝未知值/序列化三测
+
+**实测.** 2026-12-22：`global_todo_add` 新增无标签待办 → `dsh_connector_sync taskwarrior` 报告推出 1 → `task export` 出现该任务。
+
+**教训.** 同一个字段在「pull 导入」语境里是**来源标记**，搬到「push 候选」语境就成了反向门槛。语义要按语境分开命名（来源 vs 推送范围），不要让一个 `connector.tag` 在两处复用。

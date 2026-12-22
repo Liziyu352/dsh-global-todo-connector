@@ -4,6 +4,42 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] — 2026-12-22 — v2：Hub 中央待办库 + 本地回写
+
+### Added
+
+- **`connector.pushScope`: `owned | shared | all`**（默认 `shared`）。旧版 push 只推带
+  `client:<name>` 标签的待办——Agent 用 `global_todo_add` 新增的、或从 Hub 同步来的无标签
+  待办永远推不到下游。现在 `shared` 把「带本连接器标签 **或** 不带任何 `client:*` 标签」的
+  待办都视为候选；`owned` 恢复旧行为；`all` 不筛归属。`inbox` 标签在任何 scope 下都不推。
+- **本地回写镜像（`lib/mirror.js`）**：`config.hub.mirror`（默认 `true`）开启后，每
+  `mirrorIntervalMs`（默认 15000）把 Hub 中央 `todo-store` 与本机
+  `~/.dsh/global-todo/todos.json` 双向对账——按 id 合并（`updatedAt` 大者胜、平局 Hub 胜），
+  trash 按 id 并集（匿名墓碑按 canonical JSON 去重），墓碑 `at >= updatedAt` 才删除 todo；
+  CAS 冲突重读重合并最多 5 次。Hub 上来自其他实例的变更会写回本地给上游插件看，上游的
+  增删改也会经 CAS 推到 Hub。
+- **`manager.sync()` 前后镜像对账**：`fileProxy: hub` 时引擎读 Hub 中央库，同步前先对账
+  本地刚新增的待办，同步后把连接器结果写回本地；镜像失败只 warn，不阻断连接器同步。
+- `status.mirror` 字段（started / lastSyncAt / lastError / cycles / hubWrites / localWrites 等）。
+- `changelog/robust.md`：经审查站得住的决策（pushScope 默认 shared、合并规则、CAS 发号等）。
+
+### Changed
+
+- `lib/engine.js` push 候选过滤从 `todo.tags.includes(connector.tag)` 改为
+  `inPushScope(todo, connector)`；`lib/connector.js` 归一化并校验 `connector.pushScope`。
+- `cordis.patch.yml` 默认配置补上 `hub.mirror: true` 与 `hub.mirrorIntervalMs: 15000`。
+- `README.md`、`docs/CONNECTORS.md`、`docs/HUB.md` 更新 v2 能力与 pushScope 说明。
+- `.gitignore` 忽略 `hub/todos/`（运行时数据，不入库）。
+
+### Fixed
+
+- Agent / Hub 新增的无 `client:*` 标签待办永远不被推到下游（见 `changelog/bugs.md`）。
+- `fileProxy: hub` 时新增待办后立刻 sync 读不到它（同步前未对账）。
+
+### Tests
+
+- Node: 217 passing（新增 `test/mirror.test.mjs` 11 项、pushScope 相关 7 项、manager 镜像 2 项）。
+
 ## [0.3.2] — 2026-12-04 — 运行日志不再被同一批跳过记录灌满
 
 ### Fixed

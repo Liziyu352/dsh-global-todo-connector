@@ -295,15 +295,18 @@ hub 上的 `hash` 是 `sha256(yaml)` 的前 16 位，用来判断「远端是否
 
 hub 的数据是「可重建的缓存 + 共享状态」：连接器 YAML 的源头通常在 git 里，丢了 `hub.db` 不会丢待办本身，最多丢运行历史和 revision 记录。
 
-### 6.5 v2 的三个代理能力
+### 6.5 v2 的四个代理能力
 
-v2 起 hub 可以站进数据链路（全部显式 opt-in，默认行为与 v1 相同）：
+v2 起 hub 可以站进数据链路（除「本地回写镜像」外均为显式 opt-in；镜像默认在配了 `hub.url` 时启用）：
 
 | 能力 | API | 插件侧开关 | 说明 |
 | --- | --- | --- | --- |
 | file-manager | `GET/PUT /v1/files/todo-store` | 插件配置 `config.fileProxy: hub` | todos.json 读写经 hub，revision CAS 防多实例踩踏；插件侧 `lib/fileproxy.js` 与本地 store 同接口；hub 不可达时 **fail-fast**，不静默回落 |
+| 本地回写镜像 | `GET/PUT /v1/files/todo-store` | `config.hub.mirror`（默认 `true`；间隔 `hub.mirrorIntervalMs`，默认 15000） | `lib/mirror.js`：每轮把 hub 中央 `todo-store` 与本机 `~/.dsh/global-todo/todos.json` 双向对账，按 id 合并（`updatedAt` 新者胜、平局 hub 胜）；CAS 冲突重读重合并最多 5 次；仅在本地不同时用 `localStore.update` 写回，保留上游锁。上游 dsh-global-todo 只认本地文件，有了镜像它的增删改也能进 hub，hub 上来自其他实例的变更也会写回本地。`manager.sync()` 结束后会立即触发一次对账，不等定时器。trash 按 id 取并集（`at` 大者胜、平局 hub 胜），墓碑 `at >= todo.updatedAt` 时删除该 todo，之后又有编辑的 todo 会存活 |
 | request 代理 | `POST /v1/request` | 连接器 `executor.via: hub` | REST 出站经 hub：SSRF 过滤（只放行公网地址）、`${secret:ALIAS}` 在 hub 的 `secrets.json` 解析、每连接器 60 次/分钟限流、审计进 runs（不记 header 值） |
 | task-watcher | `PUT/GET/DELETE /v1/watch/{connector}` | 连接器 `watcher: hub` | hub 后台每 30s 扫到期 watcher → 抢租约（instance=`watcher`）→ POST callback（带 `x-hub-token`）。插件侧不再设本地定时器，且解析期强制 `everyMinutes: 0` 防双重触发 |
+
+多机同步的典型形态：每台 DSH 的 `fileProxy` 设为 `hub`（引擎读写 hub 中央库），镜像负责把 hub 的变更写回本机 `todos.json` 给上游插件看、并把本机新增/修改经 CAS 推到 hub；连接器的 `pushScope`（默认 `shared`）让 Agent 添加的无 `client:*` 标签待办也能被推到下游。
 
 安全注意：`--todo-store` 让 hub 拿到 todos.json 的写权，`secrets.json` 让 hub 拿到下游凭据——**hub 从「旁边」变成「链路上」后，它的机器账号权限要按能改你全部待办、读你全部下游 token 来对待**。单机自用跑回环没问题；跨机部署务必设 token + SSH 隧道。
 

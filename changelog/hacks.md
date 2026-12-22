@@ -125,3 +125,29 @@ unauthorized
 **这是黑名单，因此不完美.** 新厂商的变量名不在表里就会漏。但它把「默认泄露」变成了「默认不泄露」，方向是对的。
 
 **拆掉条件.** 改成正向白名单（`PATH`/`HOME`/`LANG` + 用户在 YAML 里显式声明的 `env`），代价是用户可能遇到「我的命令找不到某个变量」——那时再列出需要的即可。**这是更好但更烦的设计**，等有用户抱怨黑名单漏了再说。
+
+---
+
+## 9. 镜像合并里匿名 trash 墓碑按 canonical JSON 去重
+
+**约束.** 上游 `todos.json` 的 `trash` 里，老条目可能没有 `id`（只有 `at` 的匿名移除记录）。按 `id` 并集会直接丢掉它们——删除记录就没了；但也不能给匿名墓碑造一个随机/临时 id，那样每次合并都会多出一条，永远不收敛。
+
+**当前做法.** 有 `id` 的按 id 取并集；没有 `id` 的用 `canonicalJSON(entry)` 当去重键，并列时取 `at` 大者（平局 hub 胜）。匿名墓碑只参与 trash 并集，不参与「墓碑 `at >= todo.updatedAt` 触发删除」（没有 id 可关联），所以不会误删任何 todo。
+
+**已知代价.** 上游若修改匿名条目的内容（不太可能），会产生第二条；无 id 墓碑无法触发删除，只能等上游补上 id。
+
+**拆掉条件.** 上游保证每条 trash 记录都有稳定的 `id`。
+
+---
+
+## 10. `manager.sync()` 的镜像预同步失败只 warn 不中断
+
+**约束.** `fileProxy: hub` 时引擎读 Hub 中央库，而上游插件写本地 `todos.json`；sync 前必须先对账，否则刚新增的待办本次 sync 看不到。但 `mirror.reconcile()` 走网络（GET/PUT Hub）并可能抛 409 / store-corrupt。
+
+**为什么别的方案更差.** 让镜像失败直接 abort 整个 sync：镜像坏了就连下游同步也不做，用户会觉得「整个插件坏了」，而且镜像自己的失败已经记在 `status.mirror.lastError` 里，没必要再牺牲连接器运行。
+
+**当前做法.** `try { await mirror.reconcile() } catch (error) { logger?.warn?.('todo-store 镜像预同步失败：...') }`，然后照常执行 `engine.sync`。
+
+**已知代价.** 镜像持续失败时本地新增不会出现在引擎读到的 Hub 文档里，本次 push 会静默少推；不过这种状态本来就会在 `status.mirror.lastError` 里可见。
+
+**拆掉条件.** 放弃 `fileProxy: hub` 模式，或让引擎直接读本地 store。
