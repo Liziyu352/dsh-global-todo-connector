@@ -4,6 +4,29 @@
 
 ---
 
+## 同步全线失败：revision 不匹配，当前 revision 为 257
+
+**现象.** 镜头的 `lastError` 与手动同步都报 `revision 不匹配，当前 revision 为 257`，而
+`GET /v1/files/todo-store` 明明也返回 257。把刚读到的 revision 原样 PUT 回去照样 409。
+
+**根因.** `hub/store.py` 的 `commit_file()`：
+
+```python
+if expected_revision is not current:
+    raise RevisionConflict(current)
+```
+
+用 `is not` 比较整数。CPython 缓存 -5..256 的小整数，所以 revision 在 256 以内时两边是同一
+对象、比较结果「正确」；Hub 的 todo-store 写到 257 之后，JSON 反序列化出来的 257 与 SQLite
+读出来的 257 是两个对象，`is not` 恒为 True，于是 CAS 永远拒绝。
+
+**修法.** 改成 `expected_revision != current`，并补注释说明为什么不能用 `is`。
+容器镜像重建（`hub/docker-compose.yml`）后，`PUT` 从 257 → 258 成功。
+
+**钉住它的测试.** `hub/tests/test_hub_v2.py` → `test_commit_file_compares_large_revisions_by_value`。
+
+---
+
 ## 同步只发生过一次，之后再也不动
 
 **现象.** 连接器配好、跑通首轮之后，在 DSH 里勾完一条待办，TaskWarrior 那边始终不变。手动触发同步也没用；只有删掉状态文件重新来过才会再动一次。

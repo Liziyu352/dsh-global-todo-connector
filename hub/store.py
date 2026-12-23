@@ -478,7 +478,9 @@ class Store:
                 "SELECT revision FROM files WHERE name = ?", (name,)
             ).fetchone()
             current = int(row["revision"]) if row else 0
-            if expected_revision is not current:
+            # Must be !=, not `is not`: 257 is past CPython's small-int cache,
+            # so two equal ints from JSON/SQLite are different objects.
+            if expected_revision != current:
                 raise RevisionConflict(current)
             new_revision = current + 1
             apply()

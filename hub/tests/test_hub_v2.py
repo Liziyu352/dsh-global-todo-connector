@@ -297,6 +297,21 @@ def test_file_revision_is_independent_of_connector_revisions(tmp_path: Path) -> 
     assert store.file_revision("todo-store") == 2
 
 
+def test_commit_file_compares_large_revisions_by_value(tmp_path: Path) -> None:
+    """257 is outside CPython's small-int cache; `is not` rejects an equal 257."""
+    store = Store(tmp_path)
+    for revision in range(257):
+        assert store.commit_file("todo-store", revision, lambda: None) == revision + 1
+    assert store.commit_file("todo-store", 257, lambda: None) == 258
+    try:
+        store.commit_file("todo-store", 256, lambda: None)
+    except Exception as error:  # noqa: BLE001
+        assert type(error).__name__ == "RevisionConflict"
+    else:  # pragma: no cover
+        pytest.fail("stale revision was accepted")
+    assert store.file_revision("todo-store") == 258
+
+
 # ---------------------------------------------------------------------------
 # SSRF guard
 # ---------------------------------------------------------------------------

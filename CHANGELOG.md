@@ -11,6 +11,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - 测试：`test/engine.test.mjs` 新增 re-attach 用例（218 pass）。
 - 数据修复：本机 t-fdf57c4a / t-c9349d47 重复已合并（保留 t-fdf57c4a，补 `client:taskwarrior` 标签，state links 指向 TW uuid），Hub 与本地一致。
 
+## [2.0.2] — 2026-12-23 — Hub CAS 在 revision ≥ 257 后恒冲突
+
+### Fixed
+
+- `hub/store.py` `commit_file()` 用 `expected_revision is not current` 比较整数。revision ≤ 256
+  时 CPython 小整数缓存让相同值的两个对象是同一个，一切正常；Hub 的 todo-store 写到 257 后
+  每次 CAS 都变成 `True`（两个等值 int 不是同一对象），`PUT /v1/files/todo-store` 全部 409，
+  镜像与连接器同步全线失败（`revision 不匹配，当前 revision 为 257`）。改成 `!=`。
+
+### Tests
+
+- `hub/tests/test_hub_v2.py` 新增 `test_commit_file_compares_large_revisions_by_value`，
+  把 revision 推到 257 再验证相等 CAS 通过、旧 revision 仍被拒。Hub 测试 64 passed。
+
+## [2.0.1] — 2026-12-23 — 回拉的远端记录重新认领已推送的无标签本地待办
+
+### Fixed
+
+- push 用 `task import -` 时下游不回传新 uuid，`state.links[id].remoteId` 为空；pull 的标题
+  索引只收带 `client:<connector>` 标签的本地待办，Agent 用 `global_todo_add` 新增的无标签
+  待办不在其中 → 下一次 pull 把远端记录当新记录导入，产生重复。`lib/engine.js` pull 新增
+  `unlinkedPushIndex`，按精确标题把回拉的远端记录挂回 `remoteId === ""` 的已推送本地待办。
+
 ## [2.0.0] — 2026-12-22 — v2：Hub 中央待办库 + 本地回写
 
 ### Added
