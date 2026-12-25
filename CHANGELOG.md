@@ -4,6 +4,20 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] — 2026-12-25 — DSH 0.4.0 适配：engines.dsh 更新为实测范围
+
+### Changed
+
+- `engines.dsh` 从 `>=0.2.3-0 <0.3.0` 更新为 `>=0.2.3-0 <0.3.0-0 || >=0.4.0-alpha.1 <0.5.0-0`。DSH 的兼容检查用的是 `semver.satisfies(version, range, { includePrerelease: true })`（app-boot `plugin-compatibility.ts:52`）。0.3.x 从未实测，显式排除；0.4.0-alpha.1 起按静态排查结论放行。
+- 静态排查（对照 0.4.0-alpha.1 checkout）：无旧式 `ctx.on/once` 调用（唯一的 `.on` 是子进程事件）、无 `agent/request-error` 监听、不使用 workflow/Ralph/子代理后台派遣、不使用 `ctx.storage`、工具定义 `output:{schema,render}` 与 0.4.0 `ToolDefinition` 契约一致、注入服务 `tools`/`webServer`/`systemPrompt` 在 0.4.0 全部存在（服务键 `:` 分隔符迁移带兼容层，本插件未用关联键名）、profile patch 配置通过本插件 Config schema 校验（0.4.0 的配置严格校验不拒绝）。
+- 回归防线：新增 `test/engines.test.mjs`，用与宿主完全相同的 satisfies 调用断言 0.2.x/0.4.0 通过、0.3.x 与 0.5.0-0 拒绝。
+
+### Notes（数据迁移说明）
+
+- 0.4.0 的 v3 存储迁移**不涉及本插件**：待办数据仍是 `~/.dsh/global-todo/*.json` 纯文件（todos.json/settings.json 格式未变），连接器自身的 hub/mirror 目录未受影响；无数据转换，无不可逆点。
+- 动态验证（重启加载、写读重启闭环、跨工作区回归）在宿主重启窗口执行，结论记入交接文档。
+
+
 ## [2.0.1] — 2026-12-22 — push 与回拉互认：不再产生重复待办
 
 - **Bug**：pushScope=`shared` 下 Agent 新增的无标签待办推送到下游后，push 只能记下 `remoteId: ""`（`task import` 不回传新 id）。下一次 pull 按标题恢复时只索引带 `client:<name>` 标签的本地待办，找不到这条 → 新建一份只有标题的副本，原本本地的描述、链接、来源会话全部丢失。表现就是同一条待办在列表里出现两次、一边有 `client:taskwarrior` 一边没有。
